@@ -1,0 +1,401 @@
+openapi: 3.0.3
+info:
+  title: Tomato Live API
+  version: 1.0.0
+  description: |
+    Order dispatch and real-time tracking for food delivery.
+
+    **Getting a token:** `POST /api/auth/register` or `/api/auth/login`; on evaluation deployments `POST /api/eval/actors`
+    returns ready-made tokens. Press *Authorize* and paste the token.
+
+    Money is a JSON number of rupees. Times are RFC 3339 UTC. Every error has the same shape (see `Error`).
+servers: [{ url: / }]
+security: [{ bearer: [] }]
+tags: [{ name: Auth }, { name: Restaurants }, { name: Orders }, { name: Payments }, { name: Riders }, { name: Support }, { name: Admin }, { name: Evaluation }, { name: System }]
+paths:
+  /api/auth/register:
+    post:
+      tags: [Auth]
+      summary: Create a customer, restaurant or rider account
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [role, name, email, password]
+              properties:
+                role: { type: string, enum: [customer, restaurant, rider] }
+                name: { type: string }
+                email: { type: string, format: email }
+                password: { type: string, minLength: 8, maxLength: 72 }
+                location: { $ref: "#/components/schemas/Point" }
+                prep_minutes: { type: integer, description: Restaurants only, default: 15 }
+                capacity: { type: integer, description: Riders only, default: 1, minimum: 1, maximum: 20 }
+      responses:
+        "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/Session" } } } }
+        "409": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/Error" }
+  /api/auth/login:
+    post:
+      tags: [Auth]
+      summary: Exchange email and password for a JWT
+      security: []
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [email, password], properties: { email: { type: string }, password: { type: string } } } } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Session" } } } }
+        "401": { $ref: "#/components/responses/Error" }
+  /api/restaurants:
+    get:
+      tags: [Restaurants]
+      summary: List restaurants
+      security: []
+      responses: { "200": { description: OK } }
+  /api/restaurants/{id}/menu:
+    parameters: [{ $ref: "#/components/parameters/id" }]
+    get:
+      tags: [Restaurants]
+      summary: Read a menu
+      security: []
+      responses: { "200": { description: OK } }
+    put:
+      tags: [Restaurants]
+      summary: Add a menu item, or update the one with the same name (own restaurant)
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [name, price], properties: { name: { type: string }, price: { type: number, example: 249.5 }, available: { type: boolean, default: true } } } } }
+      responses:
+        "200": { description: Saved }
+        "403": { $ref: "#/components/responses/Error" }
+  /api/orders:
+    post:
+      tags: [Orders]
+      summary: Place an order (customer)
+      description: |
+        Exactly one order is created per customer and `Idempotency-Key`. A retry with the same body returns the original
+        response with status 200 and `Idempotent-Replayed: true`; a different body returns 409.
+        The total is computed on the server from the menu; client totals are ignored.
+      parameters:
+        - { name: Idempotency-Key, in: header, required: true, schema: { type: string, maxLength: 255 } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [restaurant_id, items]
+              properties:
+                restaurant_id: { type: string, format: uuid }
+                items:
+                  type: array
+                  minItems: 1
+                  maxItems: 50
+                  items:
+                    type: object
+                    required: [quantity]
+                    properties:
+                      menu_item_id: { type: string, description: Or give the exact menu item name }
+                      name: { type: string }
+                      quantity: { type: integer, minimum: 1, maximum: 100 }
+                      price: { type: number, description: "Used only by evaluation restaurants, which have no menu (default 100). Ignored otherwise." }
+                dropoff:
+                  allOf: [{ $ref: "#/components/schemas/Point" }]
+                  description: Defaults to the customer's saved location
+            example: { restaurant_id: 00000000-0000-0000-0000-000000000000, items: [{ name: Masala Dosa, quantity: 2, price: 250 }] }
+      responses:
+        "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/Order" } } } }
+        "200": { description: Idempotent replay, content: { application/json: { schema: { $ref: "#/components/schemas/Order" } } } }
+        "400": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/Error" }
+    get:
+      tags: [Orders]
+      summary: List your own orders, newest first (admins see all)
+      parameters:
+        - { name: status, in: query, schema: { $ref: "#/components/schemas/Status" } }
+        - { name: limit, in: query, schema: { type: integer, default: 50, maximum: 200 } }
+      responses: { "200": { description: OK } }
+  /api/orders/{id}:
+    parameters: [{ $ref: "#/components/parameters/id" }]
+    get:
+      tags: [Orders]
+      summary: Read an order (its customer, restaurant, rider, or an admin)
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Order" } } } }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+  /api/orders/{id}/status:
+    parameters: [{ $ref: "#/components/parameters/id" }]
+    post:
+      tags: [Orders]
+      summary: Move an order through its state machine
+      description: |
+        `PLACED -> ACCEPTED -> READY` by the restaurant (ACCEPTED needs a verified payment), `-> PICKED_UP -> DELIVERED` by the
+        assigned rider. `CANCELLED`: customer while PLACED; restaurant before pickup; admin any time before delivery, with a reason.
+        READY queues the order for dispatch; it does not dispatch inside the request.
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [status], properties: { status: { $ref: "#/components/schemas/Status" }, reason: { type: string } } } } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Order" } } } }
+        "403": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/Error" }
+  /api/orders/{id}/track:
+    parameters: [{ $ref: "#/components/parameters/id" }]
+    get:
+      tags: [Orders]
+      summary: Live tracking (Server-Sent Events)
+      description: |
+        Events: `status`, `delivery` (payment, rider assigned), `location`, `eta`, `heartbeat` (every 15 s) and `end`.
+        Except for the last two, each event is a full snapshot with status, rider location and ETA. Reconnect with `Last-Event-ID` to receive
+        missed events. Browsers, which cannot set headers on EventSource, may pass `?access_token=`.
+      parameters:
+        - { name: Last-Event-ID, in: header, schema: { type: string } }
+        - { name: access_token, in: query, schema: { type: string } }
+      responses:
+        "200": { description: Event stream, content: { text/event-stream: { schema: { $ref: "#/components/schemas/TrackingEvent" } } } }
+        "403": { $ref: "#/components/responses/Error" }
+  /api/payments/webhook:
+    post:
+      tags: [Payments]
+      summary: Payment provider webhook
+      description: |
+        Signed with `X-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256(secret, "<t>.<raw body>")>`. Timestamps more than five
+        minutes off are rejected. Each event id is applied once; an identical redelivery returns 200 with `duplicate: true`.
+      security: []
+      parameters: [{ name: X-Signature, in: header, required: true, schema: { type: string } }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id, type, data]
+              properties:
+                id: { type: string }
+                type: { type: string, example: payment.succeeded }
+                data: { type: object, properties: { order_id: { type: string }, amount: { type: number }, currency: { type: string, default: INR } } }
+      responses:
+        "200": { description: Processed or duplicate, content: { application/json: { schema: { type: object, properties: { received: { type: boolean }, outcome: { type: string }, duplicate: { type: boolean } } } } } }
+        "401": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/Error" }
+  /api/payments/mock/{id}:
+    parameters: [{ $ref: "#/components/parameters/id" }]
+    post:
+      tags: [Payments]
+      summary: Pay an order through the mock provider (only with ENABLE_MOCK_PAYMENTS=true)
+      responses: { "200": { description: Paid } }
+  /api/riders/{id}/location:
+    parameters: [{ $ref: "#/components/parameters/id" }]
+    post:
+      tags: [Riders]
+      summary: Report the rider's position (every ~5 s)
+      description: Doubles as the heartbeat; after 60 s of silence the rider is offline. Out-of-order or old pings get 409.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [lat, lng]
+              properties:
+                lat: { type: number, minimum: -85.05112878, maximum: 85.05112878 }
+                lng: { type: number, minimum: -180, maximum: 180 }
+                timestamp: { description: "Device time as RFC 3339 or Unix seconds/milliseconds. Defaults to now.", oneOf: [{ type: string }, { type: number }] }
+      responses:
+        "200": { description: Stored }
+        "409": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/Error" }
+  /api/riders/{id}/offers:
+    parameters: [{ $ref: "#/components/parameters/id" }]
+    get:
+      tags: [Riders]
+      summary: The rider's pending, unexpired offers
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  offers: { type: array, items: { type: object, properties: { offer_id: { type: string, format: uuid }, order_id: { type: string, format: uuid } } } }
+  /api/riders/{id}/offers/stream:
+    parameters: [{ $ref: "#/components/parameters/id" }]
+    get:
+      tags: [Riders]
+      summary: Offers pushed as Server-Sent Events
+      responses: { "200": { description: Event stream, content: { text/event-stream: { schema: { type: string } } } } }
+  /api/riders/{id}/offers/{offerId}/accept:
+    parameters: [{ $ref: "#/components/parameters/id" }, { $ref: "#/components/parameters/offerId" }]
+    post:
+      tags: [Riders]
+      summary: Accept an offer
+      description: Returns 410 once 30 seconds have passed, and 409 if the offer is no longer pending or the order is taken.
+      responses:
+        "200": { description: "Assigned; the order plus offer_id", content: { application/json: { schema: { $ref: "#/components/schemas/Order" } } } }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+        "410": { $ref: "#/components/responses/Error" }
+  /api/riders/{id}/offers/{offerId}/reject:
+    parameters: [{ $ref: "#/components/parameters/id" }, { $ref: "#/components/parameters/offerId" }]
+    post:
+      tags: [Riders]
+      summary: Decline an offer; the next rider is asked immediately
+      responses:
+        "200": { description: Rejected }
+        "410": { $ref: "#/components/responses/Error" }
+  /api/support/ask:
+    post:
+      tags: [Support]
+      summary: Ask about an order
+      description: |
+        Answers come from recorded data. `source` is `llm` when a language model phrased the answer and `rules` when the
+        deterministic fallback did. `facts` and `delay` always come straight from the database.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [question]
+              properties:
+                order_id: { type: string, description: Defaults to the customer's current order }
+                question: { type: string, maxLength: 1000, example: "Why is my order late?" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  answer: { type: string }
+                  order_id: { type: string }
+                  status: { $ref: "#/components/schemas/Status" }
+                  source: { type: string, enum: [llm, rules] }
+                  tools_used: { type: array, items: { type: string } }
+                  facts: { type: object }
+                  delay:
+                    type: object
+                    properties:
+                      is_delayed: { type: boolean }
+                      delay_category: { type: string, enum: [RESTAURANT_PREPARATION_DELAY, RIDER_UNAVAILABLE, DISPATCH_DELAY, TRAFFIC_DELAY, RIDER_LOCATION_STALE, PAYMENT_DELAY, UNKNOWN] }
+                      evidence: { type: array, items: { type: string } }
+                      confidence: { type: number }
+                      recommended_operational_action: { type: string }
+        "404": { $ref: "#/components/responses/Error" }
+  /api/admin/analytics/overview:
+    get:
+      tags: [Admin]
+      summary: Orders, delivery time, utilisation
+      parameters: [{ $ref: "#/components/parameters/window" }]
+      responses: { "200": { description: OK } }
+  /api/admin/analytics/dispatch:
+    get:
+      tags: [Admin]
+      summary: Dispatch latency, assignment success, offer acceptance, queue depth
+      parameters: [{ $ref: "#/components/parameters/window" }]
+      responses: { "200": { description: OK } }
+  /api/admin/analytics/delays:
+    get:
+      tags: [Admin]
+      summary: Delayed orders by evidence-based reason
+      parameters: [{ $ref: "#/components/parameters/window" }]
+      responses: { "200": { description: OK } }
+  /api/admin/integrity:
+    get:
+      tags: [Admin]
+      summary: Recount every invariant from source rows (all must be 0)
+      responses: { "200": { description: OK } }
+  /api/admin/orders/{id}/dispatch:
+    parameters: [{ $ref: "#/components/parameters/id" }]
+    get:
+      tags: [Admin]
+      summary: Explain why each rider was chosen for an order
+      responses: { "200": { description: OK } }
+  /api/admin/orders/{id}/redispatch:
+    parameters: [{ $ref: "#/components/parameters/id" }]
+    post:
+      tags: [Admin]
+      summary: Retry a dispatch that was given up
+      responses:
+        "202": { description: Queued }
+        "409": { $ref: "#/components/responses/Error" }
+  /api/eval/actors:
+    post:
+      tags: [Evaluation]
+      summary: Create test actors with tokens (only with ENABLE_EVAL_HOOKS=true)
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                riders: { type: integer, maximum: 1000 }
+                restaurants: { type: integer, maximum: 1000 }
+                customers: { type: integer, maximum: 1000 }
+                near: { $ref: "#/components/schemas/Point" }
+                rider_capacity: { type: integer, default: 2 }
+            example: { riders: 100, restaurants: 10, customers: 100, near: { lat: 12.9716, lng: 77.5946 }, rider_capacity: 2 }
+      responses: { "201": { description: Created } }
+  /healthz: { get: { tags: [System], summary: Process is alive, security: [], responses: { "200": { description: OK } } } }
+  /readyz: { get: { tags: [System], summary: PostgreSQL and Redis are reachable, security: [], responses: { "200": { description: Ready }, "503": { description: Not ready } } } }
+  /metrics: { get: { tags: [System], summary: Prometheus metrics, security: [], responses: { "200": { description: OK } } } }
+components:
+  securitySchemes:
+    bearer: { type: http, scheme: bearer, bearerFormat: JWT }
+  parameters:
+    id: { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+    offerId: { name: offerId, in: path, required: true, schema: { type: string, format: uuid } }
+    window: { name: window, in: query, description: "Go duration between 1m and 168h", schema: { type: string, default: 1h } }
+  responses:
+    Error: { description: Error, content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+  schemas:
+    Point: { type: object, required: [lat, lng], properties: { lat: { type: number, example: 12.9716 }, lng: { type: number, example: 77.5946 } } }
+    Status: { type: string, enum: [PLACED, ACCEPTED, READY, PICKED_UP, DELIVERED, CANCELLED] }
+    Session: { type: object, properties: { id: { type: string }, role: { type: string }, token: { type: string } } }
+    Error:
+      type: object
+      properties:
+        error: { type: object, properties: { code: { type: string, example: ORDER_ALREADY_ASSIGNED }, message: { type: string }, request_id: { type: string, format: uuid } } }
+    Order:
+      type: object
+      required: [id, status, total]
+      properties:
+        id: { type: string, format: uuid }
+        status: { $ref: "#/components/schemas/Status" }
+        total: { type: number, example: 500 }
+        currency: { type: string, example: INR }
+        payment_status: { type: string, enum: [PENDING, PAID, REFUND_PENDING] }
+        customer_id: { type: string, format: uuid }
+        restaurant_id: { type: string, format: uuid }
+        rider_id: { type: string, format: uuid, nullable: true }
+        items: { type: array, items: { type: object, properties: { menu_item_id: { type: string }, name: { type: string }, quantity: { type: integer }, unit_price: { type: number } } } }
+        pickup: { $ref: "#/components/schemas/Point" }
+        dropoff: { $ref: "#/components/schemas/Point" }
+        created_at: { type: string, format: date-time }
+        ready_at: { type: string, format: date-time }
+        assigned_at: { type: string, format: date-time }
+        delivered_at: { type: string, format: date-time }
+    ETA:
+      type: object
+      nullable: true
+      description: An estimate from distance and average speed; no live traffic data is used.
+      properties: { minutes: { type: integer }, seconds: { type: integer }, arrival_at: { type: string, format: date-time }, estimated: { type: boolean }, method: { type: string } }
+    TrackingEvent:
+      type: object
+      properties:
+        type: { type: string, example: RIDER_LOCATION }
+        order_id: { type: string }
+        status: { $ref: "#/components/schemas/Status" }
+        rider_id: { type: string, nullable: true }
+        location: { type: object, nullable: true, properties: { lat: { type: number }, lng: { type: number }, recorded_at: { type: string } } }
+        eta: { $ref: "#/components/schemas/ETA" }
+        timestamp: { type: string, format: date-time }
