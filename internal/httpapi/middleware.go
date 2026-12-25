@@ -65,6 +65,13 @@ func (a *API) fail(w http.ResponseWriter, r *http.Request, err error) {
 		"code": e.Code, "message": e.Message, "request_id": requestID(r.Context())}})
 }
 
+// Every rider sends these several times in a few seconds. One log line for each
+// would cost more than the useful part of the request, so only slow or failed
+// ones are logged. The metrics count all of them.
+var polled = map[string]bool{"GET /api/riders/{id}/offers": true, "POST /api/riders/{id}/location": true}
+
+const slowPoll = 250 * time.Millisecond
+
 // observe adds the request id, panic recovery, access log and metrics.
 func (a *API) observe(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -91,6 +98,9 @@ func (a *API) observe(next http.Handler) http.Handler {
 			took := time.Since(start)
 			if ww.Header().Get("Content-Type") != "text/event-stream" {
 				platform.HTTPDuration.WithLabelValues(r.Method, route, strconv.Itoa(ww.Status())).Observe(took.Seconds())
+			}
+			if ww.Status() == http.StatusOK && took < slowPoll && polled[r.Method+" "+route] {
+				return
 			}
 			// Path only: query strings may carry an SSE access token.
 			a.log.Info("http", "request_id", id, "method", r.Method, "path", r.URL.Path, "status", ww.Status(),

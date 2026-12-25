@@ -36,7 +36,7 @@ func NewOffers(db *pgxpool.Pool, n events.Notifier, q Enqueuer) *Offers { return
 // even before the worker has processed the expiry.
 func (s *Offers) Pending(ctx context.Context, riderID uuid.UUID) ([]Offer, error) {
 	rows, err := s.db.Query(ctx, `SELECT id, order_id FROM rider_offers
-		WHERE rider_id = $1 AND status = 'PENDING' AND expires_at > now() ORDER BY created_at`, riderID)
+		WHERE rider_id = $1 AND status = 'PENDING' AND expires_at > now() ORDER BY created_at`, [16]byte(riderID)) // plain bytes: cheaper to encode, and riders poll constantly
 	if err != nil {
 		return nil, err
 	}
@@ -50,37 +50,41 @@ func (s *Offers) Pending(ctx context.Context, riderID uuid.UUID) ([]Offer, error
 // lockOffer takes the locks every order-changing transaction takes, in the
 // same order (order row, then offer row), so these paths cannot deadlock.
 // It returns the database time at which the offer was found to be live.
-func (s *Offers) lockOffer(ctx context.Context, tx pgx.Tx, riderID, offerID uuid.UUID) (orderID uuid.UUID, at time.Time, err error) {
-	var owner uuid.UUID
-	err = tx.QueryRow(ctx, `SELECT order_id, rider_id FROM rider_offers WHERE id = $1`, offerID).Scan(&orderID, &owner)
-	if errors.Is(err, pgx.ErrNoRows) || (err == nil && owner != riderID) {
-		return uuid.Nil, at, domain.ErrOfferNotFound
-	}
-	if err != nil {
-		return uuid.Nil, at, err
-	}
+func (s *Offers) lockOffer(ctx context.Context, tx pgx.Tx, riderID, offerID uuid.UUID) (orderID uuid.UUID, at time.Time, assigned bool, err error) {
 	var status domain.Status
-	if err = tx.QueryRow(ctx, `SELECT status FROM orders WHERE id = $1 FOR UPDATE`, orderID).Scan(&status); err != nil {
-		return uuid.Nil, at, err
-	}
-
-	// clock_timestamp(), not now(): now() is frozen at transaction start, so a
-	// request that waited for the lock could otherwise accept an expired offer.
 	var offerStatus string
 	var expiresAt time.Time
-	if err = tx.QueryRow(ctx, `SELECT status, expires_at, clock_timestamp()
-		FROM rider_offers WHERE id = $1 FOR UPDATE`, offerID).Scan(&offerStatus, &expiresAt, &at); err != nil {
-		return uuid.Nil, at, err
+	// One round trip, but separate statements: the later ones see everything
+	// committed before the order lock was granted. An offer never changes its
+	// order or rider, so finding the order needs no lock.
+	b := &pgx.Batch{}
+	b.Queue(`SELECT id, status FROM orders WHERE id = (SELECT order_id FROM rider_offers WHERE id = $1 AND rider_id = $2) FOR UPDATE`,
+		offerID, riderID).QueryRow(func(row pgx.Row) error {
+		err := row.Scan(&orderID, &status)
+		if errors.Is(err, pgx.ErrNoRows) { // unknown, or another rider's
+			return domain.ErrOfferNotFound
+		}
+		return err
+	})
+	// clock_timestamp(), not now(): now() is frozen at transaction start, so a
+	// request that waited for the lock could otherwise accept an expired offer.
+	b.Queue(`SELECT status, expires_at, clock_timestamp() FROM rider_offers WHERE id = $1 AND rider_id = $2 FOR UPDATE`,
+		offerID, riderID).QueryRow(func(row pgx.Row) error { return row.Scan(&offerStatus, &expiresAt, &at) })
+	b.Queue(`SELECT EXISTS (SELECT 1 FROM rider_offers f JOIN rider_assignments a ON a.order_id = f.order_id
+		WHERE f.id = $1 AND a.status <> 'CANCELLED')`, offerID).
+		QueryRow(func(row pgx.Row) error { return row.Scan(&assigned) })
+	if err = tx.SendBatch(ctx, b).Close(); err != nil {
+		return uuid.Nil, at, false, err
 	}
 	switch {
 	case offerStatus == "EXPIRED", offerStatus == "PENDING" && !at.Before(expiresAt):
-		return uuid.Nil, at, domain.ErrOfferExpired
+		return uuid.Nil, at, false, domain.ErrOfferExpired
 	case offerStatus != "PENDING":
-		return uuid.Nil, at, domain.ErrOfferResolved
+		return uuid.Nil, at, false, domain.ErrOfferResolved
 	case status != domain.Ready:
-		return uuid.Nil, at, domain.ErrNotDispatching
+		return uuid.Nil, at, false, domain.ErrNotDispatching
 	}
-	return orderID, at, nil
+	return orderID, at, assigned, nil
 }
 
 // Accept turns a live offer into the order's single assignment. The capacity
@@ -91,42 +95,39 @@ func (s *Offers) Accept(ctx context.Context, riderID, offerID uuid.UUID) (uuid.U
 	var waited float64
 	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) (err error) {
 		var decidedAt time.Time
-		if orderID, decidedAt, err = s.lockOffer(ctx, tx, riderID, offerID); err != nil {
-			return err
-		}
 		var assigned bool
-		if err = tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM rider_assignments
-			WHERE order_id = $1 AND status <> 'CANCELLED')`, orderID).Scan(&assigned); err != nil {
+		if orderID, decidedAt, assigned, err = s.lockOffer(ctx, tx, riderID, offerID); err != nil {
 			return err
 		}
 		if assigned {
 			return domain.ErrAssigned
 		}
+		// All in one round trip; any error, including a full rider, rolls back everything.
+		b := &pgx.Batch{}
 		// Defence in depth: lock the rider and recount from the source rows
 		// rather than trusting the reservation counter alone.
-		var free bool
-		if err = tx.QueryRow(ctx, `UPDATE riders r SET offers_accepted = offers_accepted + 1 WHERE id = $1
+		b.Queue(`UPDATE riders r SET offers_accepted = offers_accepted + 1 WHERE id = $1
 			RETURNING is_active AND (SELECT count(*) FROM rider_assignments a
-				WHERE a.rider_id = r.id AND a.status = 'ACTIVE') < capacity`, riderID).Scan(&free); err != nil {
-			return err
-		}
-		if !free {
-			return domain.ErrCapacity
-		}
-		if _, err = tx.Exec(ctx, `UPDATE rider_offers SET status = 'ACCEPTED', resolved_at = $2
-			WHERE id = $1`, offerID, decidedAt); err != nil {
-			return err
-		}
-		if _, err = tx.Exec(ctx, `INSERT INTO rider_assignments (id, order_id, rider_id, offer_id)
-			VALUES ($1,$2,$3,$4)`, uuid.New(), orderID, riderID, offerID); err != nil {
-			return err
-		}
-		if err = tx.QueryRow(ctx, `UPDATE dispatch_jobs j SET status = 'DONE', updated_at = now() FROM orders o
+				WHERE a.rider_id = r.id AND a.status = 'ACTIVE') < capacity`, riderID).QueryRow(func(row pgx.Row) error {
+			var free bool
+			if err := row.Scan(&free); err != nil {
+				return err
+			}
+			if !free {
+				return domain.ErrCapacity
+			}
+			return nil
+		})
+		b.Queue(`UPDATE rider_offers SET status = 'ACCEPTED', resolved_at = $2 WHERE id = $1`, offerID, decidedAt)
+		b.Queue(`INSERT INTO rider_assignments (id, order_id, rider_id, offer_id) VALUES ($1,$2,$3,$4)`,
+			uuid.New(), orderID, riderID, offerID)
+		b.Queue(`UPDATE dispatch_jobs j SET status = 'DONE', updated_at = now() FROM orders o
 			WHERE j.order_id = $1 AND o.id = j.order_id RETURNING extract(epoch FROM $2::timestamptz - o.ready_at)::float8`,
-			orderID, decidedAt).Scan(&waited); err != nil {
+			orderID, decidedAt).QueryRow(func(row pgx.Row) error { return row.Scan(&waited) })
+		if err = events.Queue(b, orderID, events.RiderAssigned, map[string]any{"rider_id": riderID}); err != nil {
 			return err
 		}
-		return events.Append(ctx, tx, orderID, events.RiderAssigned, map[string]any{"rider_id": riderID})
+		return tx.SendBatch(ctx, b).Close()
 	})
 	if err != nil {
 		return uuid.Nil, err
@@ -141,7 +142,7 @@ func (s *Offers) Accept(ctx context.Context, riderID, offerID uuid.UUID) (uuid.U
 func (s *Offers) Reject(ctx context.Context, riderID, offerID uuid.UUID) error {
 	var orderID uuid.UUID
 	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) (err error) {
-		if orderID, _, err = s.lockOffer(ctx, tx, riderID, offerID); err != nil {
+		if orderID, _, _, err = s.lockOffer(ctx, tx, riderID, offerID); err != nil {
 			return err
 		}
 		if _, _, err = ResolvePendingOffer(ctx, tx, orderID, "REJECTED"); err != nil {

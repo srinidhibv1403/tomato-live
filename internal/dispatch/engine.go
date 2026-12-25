@@ -54,23 +54,26 @@ const (
 // Process advances one order by at most one offer. It is safe to call any
 // number of times, from any number of workers, for the same order.
 func (e *Engine) Process(ctx context.Context, orderID uuid.UUID) (Outcome, error) {
-	// Expiry commits on its own so that releasing rider A and reserving rider B
-	// never happen in one transaction (that could deadlock with the reverse).
-	if err := e.expireIfDue(ctx, orderID); err != nil {
-		return "", fmt.Errorf("expire: %w", err)
-	}
-
 	var pickup domain.Point
 	var attempts int
-	var hadOffer bool
-	err := e.db.QueryRow(ctx, `SELECT r.lat, r.lng, j.attempts, j.first_offer_at IS NOT NULL FROM orders o
+	var hadOffer, due bool
+	err := e.db.QueryRow(ctx, `SELECT r.lat, r.lng, j.attempts, j.first_offer_at IS NOT NULL,
+		EXISTS (SELECT 1 FROM rider_offers f WHERE f.order_id = o.id AND f.status = 'PENDING' AND f.expires_at <= clock_timestamp())
+		FROM orders o
 		JOIN restaurants r ON r.id = o.restaurant_id JOIN dispatch_jobs j ON j.order_id = o.id
-		WHERE o.id = $1`, orderID).Scan(&pickup.Lat, &pickup.Lng, &attempts, &hadOffer)
+		WHERE o.id = $1`, orderID).Scan(&pickup.Lat, &pickup.Lng, &attempts, &hadOffer, &due)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return NotNeeded, nil
 	}
 	if err != nil {
 		return "", err
+	}
+	if due {
+		// Expiry commits on its own so that releasing rider A and reserving rider B
+		// never happen in one transaction (that could deadlock with the reverse).
+		if err := e.expireIfDue(ctx, orderID); err != nil {
+			return "", fmt.Errorf("expire: %w", err)
+		}
 	}
 
 	// Redis is queried before the transaction so no row lock waits on it. The
@@ -84,11 +87,15 @@ func (e *Engine) Process(ctx context.Context, orderID uuid.UUID) (Outcome, error
 
 	at := Attempt{Retry: attempts, RadiusKM: radius}
 	err = pgx.BeginFunc(ctx, e.db, func(tx pgx.Tx) (err error) {
-		at.Outcome, err = e.offerNext(ctx, tx, orderID, pickup, cands, &at)
-		if err != nil {
+		// Writes that need no answer are collected and sent in one round trip.
+		writes := &pgx.Batch{}
+		if at.Outcome, err = e.offerNext(ctx, tx, writes, orderID, pickup, cands, &at); err != nil {
 			return err
 		}
-		return e.record(ctx, tx, orderID, &at)
+		if err = record(writes, orderID, &at); err != nil || writes.Len() == 0 {
+			return err
+		}
+		return tx.SendBatch(ctx, writes).Close()
 	})
 	if err != nil {
 		return "", err
@@ -137,20 +144,24 @@ func (e *Engine) expireIfDue(ctx context.Context, orderID uuid.UUID) error {
 
 // offerNext runs with the order row locked, so of any number of concurrent
 // workers one creates the offer and the rest see it and stop.
-func (e *Engine) offerNext(ctx context.Context, tx pgx.Tx, orderID uuid.UUID, pickup domain.Point,
+func (e *Engine) offerNext(ctx context.Context, tx pgx.Tx, writes *pgx.Batch, orderID uuid.UUID, pickup domain.Point,
 	cands []riders.Candidate, at *Attempt) (Outcome, error) {
 	var status domain.Status
 	var drop domain.Point
-	if err := tx.QueryRow(ctx, `SELECT status, drop_lat, drop_lng FROM orders WHERE id = $1 FOR UPDATE`,
-		orderID).Scan(&status, &drop.Lat, &drop.Lng); err != nil {
-		return "", err
-	}
 	var assigned bool
 	var liveUntil *time.Time
-	if err := tx.QueryRow(ctx, `SELECT
+	var known map[uuid.UUID]facts
+	// One round trip, but three statements: each takes its own snapshot, so the
+	// second and third see everything committed before the lock was granted.
+	reads := &pgx.Batch{}
+	reads.Queue(`SELECT status, drop_lat, drop_lng FROM orders WHERE id = $1 FOR UPDATE`, orderID).
+		QueryRow(func(row pgx.Row) error { return row.Scan(&status, &drop.Lat, &drop.Lng) })
+	reads.Queue(`SELECT
 		EXISTS (SELECT 1 FROM rider_assignments WHERE order_id = $1 AND status <> 'CANCELLED'),
 		(SELECT expires_at FROM rider_offers WHERE order_id = $1 AND status = 'PENDING')`,
-		orderID).Scan(&assigned, &liveUntil); err != nil {
+		orderID).QueryRow(func(row pgx.Row) error { return row.Scan(&assigned, &liveUntil) })
+	e.eligible(reads, orderID, cands, &known)
+	if err := tx.SendBatch(ctx, reads).Close(); err != nil {
 		return "", err
 	}
 	if status != domain.Ready || assigned {
@@ -160,16 +171,12 @@ func (e *Engine) offerNext(ctx context.Context, tx pgx.Tx, orderID uuid.UUID, pi
 		return Outstanding, setJob(ctx, tx, orderID, `status = 'OFFERED', next_attempt_at = $2`, *liveUntil)
 	}
 
-	known, err := e.eligible(ctx, tx, orderID, cands)
-	if err != nil {
-		return "", err
-	}
 	ranked := rank(cands, known, pickup, drop, e.cfg.Weights, e.cfg.AvgSpeedKMH, e.cfg.HeartbeatTTL,
 		e.cfg.SilentAfter, e.cfg.Strategy != "scored", e.cfg.BatchingEnabled, time.Now())
 	at.observe(cands, known, ranked)
 	for i, s := range ranked {
 		// eligible() read without locks; the reservation is the real decision.
-		ok, err := riders.TryReserve(ctx, tx, s.RiderID)
+		ok, now, err := riders.TryReserve(ctx, tx, s.RiderID)
 		if err != nil {
 			return "", err
 		}
@@ -178,12 +185,12 @@ func (e *Engine) offerNext(ctx context.Context, tx pgx.Tx, orderID uuid.UUID, pi
 			continue
 		}
 		at.result[s.RiderID] = "selected"
-		return Offered, e.createOffer(ctx, tx, orderID, at, ranked[i:])
+		return Offered, e.createOffer(writes, orderID, at, now, ranked[i:])
 	}
 	return e.backOff(ctx, tx, orderID)
 }
 
-func (e *Engine) createOffer(ctx context.Context, tx pgx.Tx, orderID uuid.UUID, at *Attempt, ranked []Scored) error {
+func (e *Engine) createOffer(b *pgx.Batch, orderID uuid.UUID, at *Attempt, now time.Time, ranked []Scored) error {
 	win := ranked[0]
 	decision, err := json.Marshal(map[string]any{
 		"strategy": e.cfg.Strategy, "radius_km": at.RadiusKM, "online_riders_considered": at.online, "eligible_riders": len(ranked),
@@ -193,20 +200,15 @@ func (e *Engine) createOffer(ctx context.Context, tx pgx.Tx, orderID uuid.UUID, 
 		return err
 	}
 	offerID := uuid.New()
-	var expires time.Time
-	if err := tx.QueryRow(ctx, `INSERT INTO rider_offers (id, order_id, rider_id, created_at, expires_at, decision)
-		VALUES ($1, $2, $3, clock_timestamp(), clock_timestamp() + $4::interval, $5) RETURNING expires_at`,
-		offerID, orderID, win.RiderID, e.cfg.OfferTTL, decision).Scan(&expires); err != nil {
-		return err
-	}
+	expires := now.Add(e.cfg.OfferTTL) // now is the database's clock
+	b.Queue(`INSERT INTO rider_offers (id, order_id, rider_id, created_at, expires_at, decision)
+		VALUES ($1, $2, $3, $4, $5, $6)`, offerID, orderID, win.RiderID, now, expires, decision)
 	at.RiderID, at.OfferID, at.OfferExpiresAt = &win.RiderID, &offerID, &expires
 	// next_attempt_at doubles as the expiry timer: no goroutine sleeps for 30s,
 	// so a crashed worker loses no timers.
-	if err := setJob(ctx, tx, orderID, `status = 'OFFERED', attempts = 0, next_attempt_at = $2,
-		first_offer_at = COALESCE(first_offer_at, clock_timestamp())`, expires); err != nil {
-		return err
-	}
-	return events.Append(ctx, tx, orderID, events.OfferCreated, map[string]any{
+	b.Queue(`UPDATE dispatch_jobs SET updated_at = now(), status = 'OFFERED', attempts = 0, next_attempt_at = $2,
+		first_offer_at = COALESCE(first_offer_at, clock_timestamp()) WHERE order_id = $1`, orderID, expires)
+	return events.Queue(b, orderID, events.OfferCreated, map[string]any{
 		"offer_id": offerID, "rider_id": win.RiderID, "expires_at": expires, "score": round(win.Score)})
 }
 
@@ -233,14 +235,14 @@ func setJob(ctx context.Context, tx pgx.Tx, orderID uuid.UUID, set string, args 
 	return err
 }
 
-// eligible loads, in one query, what PostgreSQL knows about the candidates and
+// eligible queues one query for what PostgreSQL knows about the candidates and
 // why some of them may not be offered this order.
-func (e *Engine) eligible(ctx context.Context, tx pgx.Tx, orderID uuid.UUID, cands []riders.Candidate) (map[uuid.UUID]facts, error) {
+func (e *Engine) eligible(b *pgx.Batch, orderID uuid.UUID, cands []riders.Candidate, out *map[uuid.UUID]facts) {
 	ids := make([]uuid.UUID, len(cands))
 	for i, c := range cands {
 		ids[i] = c.RiderID
 	}
-	rows, err := tx.Query(ctx, `
+	b.Queue(`
 		SELECT r.id, r.capacity, r.reserved_slots, r.offers_total, r.offers_accepted, act.n,
 		       CASE WHEN act.n = 1 THEN act.status END, COALESCE(act.plat,0), COALESCE(act.plng,0),
 		       COALESCE(act.dlat,0), COALESCE(act.dlng,0),
@@ -258,22 +260,19 @@ func (e *Engine) eligible(ctx context.Context, tx pgx.Tx, orderID uuid.UUID, can
 			WHERE a.rider_id = r.id AND a.status = 'ACTIVE'
 			  AND r.is_active AND r.reserved_slots < r.capacity) act -- not looked up for riders who are out anyway
 		WHERE r.id = ANY($1)`,
-		ids, orderID, e.cfg.RiderCooldown)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := make(map[uuid.UUID]facts, len(cands))
-	for rows.Next() {
-		var id uuid.UUID
-		var f facts
-		if err := rows.Scan(&id, &f.Capacity, &f.Reserved, &f.OffersTotal, &f.OffersDone, &f.ActiveOrders,
-			&f.OtherStatus, &f.OtherPickup.Lat, &f.OtherPickup.Lng, &f.Drop.Lat, &f.Drop.Lng, &f.Excluded); err != nil {
-			return nil, err
+		ids, orderID, e.cfg.RiderCooldown).Query(func(rows pgx.Rows) error {
+		*out = make(map[uuid.UUID]facts, len(cands))
+		for rows.Next() {
+			var id uuid.UUID
+			var f facts
+			if err := rows.Scan(&id, &f.Capacity, &f.Reserved, &f.OffersTotal, &f.OffersDone, &f.ActiveOrders,
+				&f.OtherStatus, &f.OtherPickup.Lat, &f.OtherPickup.Lng, &f.Drop.Lat, &f.Drop.Lng, &f.Excluded); err != nil {
+				return err
+			}
+			(*out)[id] = f
 		}
-		out[id] = f
-	}
-	return out, rows.Err()
+		return rows.Err()
+	})
 }
 
 // Redispatch revives a FAILED job (admin action).

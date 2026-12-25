@@ -296,38 +296,44 @@ func (s *Service) SetStatus(ctx context.Context, a domain.Actor, id uuid.UUID, t
 				return err
 			}
 		}
-		if _, err = tx.Exec(ctx, `UPDATE orders SET status = $2, `+stamp[to]+` = now() WHERE id = $1`, id, to); err != nil {
+		b := &pgx.Batch{} // one round trip
+		b.Queue(`UPDATE orders SET status = $2, `+stamp[to]+` = now() WHERE id = $1`, id, to)
+		if to == domain.Delivered || to == domain.Cancelled {
+			// Their side effects build on the new status, so it goes first.
+			if err = tx.SendBatch(ctx, b).Close(); err != nil {
+				return err
+			}
+			if err = s.sideEffects(ctx, tx, id, to, reason); err != nil {
+				return err
+			}
+			b = &pgx.Batch{}
+		}
+		if to == domain.Ready {
+			// The short delay avoids a duplicate wake-up from the scheduler in the normal case.
+			b.Queue(`INSERT INTO dispatch_jobs (order_id, next_attempt_at) VALUES ($1, now() + interval '3 seconds')`, id)
+		}
+		if err = events.Queue(b, id, events.StatusChanged, map[string]any{"from": from, "status": to, "by": a.Role}); err != nil {
 			return err
 		}
-		if err = s.sideEffects(ctx, tx, id, to, reason); err != nil {
-			return err
-		}
-		if err = events.Append(ctx, tx, id, events.StatusChanged, map[string]any{"from": from, "status": to, "by": a.Role}); err != nil {
-			return err
-		}
-		o, err = Load(ctx, tx, id)
-		return err
+		queueLoad(b, id, &o)
+		return tx.SendBatch(ctx, b).Close()
 	})
 	if err != nil {
 		return domain.Order{}, err
 	}
-	s.notify.Notify(ctx, events.OrderTopic(id))
-	if to == domain.Ready {
+	if to == domain.Ready { // before the customer's update: a rider should not wait for it
 		// Only a wake-up: the job row is already durable, so if Redis is down the
 		// scheduler dispatches the order once Redis returns.
 		if err := s.queue.Enqueue(ctx, id); err != nil {
 			s.log.Warn("enqueue failed; scheduler will recover", "order_id", id, "err", err)
 		}
 	}
+	s.notify.Notify(ctx, events.OrderTopic(id))
 	return o, nil
 }
 
 func (s *Service) sideEffects(ctx context.Context, tx pgx.Tx, id uuid.UUID, to domain.Status, reason string) error {
 	switch to {
-	case domain.Ready:
-		// The short delay avoids a duplicate wake-up from the scheduler in the normal case.
-		_, err := tx.Exec(ctx, `INSERT INTO dispatch_jobs (order_id, next_attempt_at) VALUES ($1, now() + interval '3 seconds')`, id)
-		return err
 	case domain.Delivered:
 		return riders.EndAssignment(ctx, tx, id, "COMPLETED")
 	case domain.Cancelled:

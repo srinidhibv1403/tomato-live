@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -12,11 +13,15 @@ import (
 // TryReserve takes one capacity slot. The predicate is re-evaluated by
 // PostgreSQL after it waits for the row lock, so when two orders race for the
 // last slot exactly one UPDATE matches. Returns false when the rider is full.
-func TryReserve(ctx context.Context, tx pgx.Tx, riderID uuid.UUID) (bool, error) {
-	tag, err := tx.Exec(ctx, `UPDATE riders
+// at is the database time of the reservation, from which the offer's lifetime runs.
+func TryReserve(ctx context.Context, tx pgx.Tx, riderID uuid.UUID) (ok bool, at time.Time, err error) {
+	err = tx.QueryRow(ctx, `UPDATE riders
 		SET reserved_slots = reserved_slots + 1, offers_total = offers_total + 1
-		WHERE id = $1 AND is_active AND reserved_slots < capacity`, riderID)
-	return tag.RowsAffected() == 1, err
+		WHERE id = $1 AND is_active AND reserved_slots < capacity RETURNING clock_timestamp()`, riderID).Scan(&at)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, at, nil
+	}
+	return err == nil, at, err
 }
 
 func release(ctx context.Context, tx pgx.Tx, riderID uuid.UUID) error {

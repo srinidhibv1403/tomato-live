@@ -31,16 +31,25 @@ var public = map[string]bool{OrderPlaced: true, PaymentVerified: true, StatusCha
 // can never disagree with the state change it describes. Callers hold the order
 // row lock, which makes ids monotonic per order in commit order.
 func Append(ctx context.Context, tx pgx.Tx, orderID uuid.UUID, typ string, data map[string]any) error {
+	b := &pgx.Batch{}
+	if err := Queue(b, orderID, typ, data); err != nil {
+		return err
+	}
+	return tx.SendBatch(ctx, b).Close()
+}
+
+// Queue is Append for a batch, which sends several statements in one round trip.
+func Queue(b *pgx.Batch, orderID uuid.UUID, typ string, data map[string]any) error {
 	if data == nil {
 		data = map[string]any{}
 	}
-	b, err := json.Marshal(data)
+	raw, err := json.Marshal(data)
 	if err != nil {
 		return err
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO order_events (order_id, type, public, data) VALUES ($1,$2,$3,$4)`,
-		orderID, typ, public[typ], b)
-	return err
+	b.Queue(`INSERT INTO order_events (order_id, type, public, data) VALUES ($1,$2,$3,$4)`,
+		orderID, typ, public[typ], raw)
+	return nil
 }
 
 // Topics used on Redis Pub/Sub.

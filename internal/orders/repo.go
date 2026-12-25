@@ -49,6 +49,17 @@ func Load(ctx context.Context, q Querier, id uuid.UUID) (domain.Order, error) {
 	if err != nil {
 		return domain.Order{}, err
 	}
+	return one(rows)
+}
+
+func queueLoad(b *pgx.Batch, id uuid.UUID, o *domain.Order) {
+	b.Queue(selectOrder+`WHERE o.id = $1`, id).Query(func(rows pgx.Rows) (err error) {
+		*o, err = one(rows)
+		return err
+	})
+}
+
+func one(rows pgx.Rows) (domain.Order, error) {
 	o, err := pgx.CollectExactlyOneRow(rows, scanOrder)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return o, domain.ErrOrderNotFound
@@ -59,8 +70,10 @@ func Load(ctx context.Context, q Querier, id uuid.UUID) (domain.Order, error) {
 // lock takes the order row lock and then reads the order in a fresh statement,
 // so the caller sees everything committed before it got the lock.
 func lock(ctx context.Context, tx pgx.Tx, id uuid.UUID) (domain.Order, error) {
-	if _, err := tx.Exec(ctx, `SELECT 1 FROM orders WHERE id = $1 FOR UPDATE`, id); err != nil {
-		return domain.Order{}, err
-	}
-	return Load(ctx, tx, id)
+	var o domain.Order
+	b := &pgx.Batch{} // two statements in one round trip
+	b.Queue(`SELECT 1 FROM orders WHERE id = $1 FOR UPDATE`, id)
+	queueLoad(b, id, &o)
+	err := tx.SendBatch(ctx, b).Close()
+	return o, err
 }

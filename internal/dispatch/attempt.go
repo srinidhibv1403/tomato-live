@@ -86,10 +86,10 @@ func (a *Attempt) observe(cands []riders.Candidate, known map[uuid.UUID]facts, r
 // decided is false when a wake-up found nothing to do.
 func (a *Attempt) decided() bool { return a.Outcome != NotNeeded && a.Outcome != Outstanding }
 
-// record stores the attempt in the transaction that acts on it. An order that
+// record queues the attempt for the transaction that acts on it. An order that
 // waits for a rider is retried every few seconds, so those attempts are stored
 // only at retry 0, 1, 3, 7, 15, ... and at the end. The log has all of them.
-func (e *Engine) record(ctx context.Context, tx pgx.Tx, orderID uuid.UUID, a *Attempt) error {
+func record(w *pgx.Batch, orderID uuid.UUID, a *Attempt) error {
 	if !a.decided() {
 		return nil
 	}
@@ -102,19 +102,22 @@ func (e *Engine) record(ctx context.Context, tx pgx.Tx, orderID uuid.UUID, a *At
 			rows = append(rows, c)
 		}
 	}
+	since := func(row pgx.Row) error { return row.Scan(&a.SinceReadyMS) }
 	n := a.Retry + 1
 	if a.Outcome == NoRider && n&(n-1) != 0 {
-		return tx.QueryRow(ctx, `SELECT `+sinceReady+` FROM orders WHERE id = $1`, orderID).Scan(&a.SinceReadyMS)
+		w.Queue(`SELECT `+sinceReady+` FROM orders WHERE id = $1`, orderID).QueryRow(since)
+		return nil
 	}
 	b, err := json.Marshal(rows)
 	if err != nil {
 		return err
 	}
-	return tx.QueryRow(ctx, `INSERT INTO dispatch_attempts (order_id, outcome, retry, radius_km, candidates_total, candidates,
+	w.Queue(`INSERT INTO dispatch_attempts (order_id, outcome, retry, radius_km, candidates_total, candidates,
 			rider_id, offer_id, offer_expires_at, since_ready_ms)
 		SELECT id, $2, $3, $4, $5, $6, $7, $8, $9, `+sinceReady+` FROM orders WHERE id = $1
 		RETURNING since_ready_ms`,
-		orderID, a.Outcome, a.Retry, a.RadiusKM, a.Total, b, a.RiderID, a.OfferID, a.OfferExpiresAt).Scan(&a.SinceReadyMS)
+		orderID, a.Outcome, a.Retry, a.RadiusKM, a.Total, b, a.RiderID, a.OfferID, a.OfferExpiresAt).QueryRow(since)
+	return nil
 }
 
 const sinceReady = `(extract(epoch FROM clock_timestamp() - ready_at) * 1000)::bigint`
