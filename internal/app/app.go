@@ -102,6 +102,9 @@ func (a *App) API(ctx context.Context, provider support.Provider) (chi.Router, *
 		Analytics: reports,
 		Eval:      evalhooks.NewService(a.DB, a.Locations, tokens),
 		Ready:     a.Ready,
+		WorkerHealth: func(ctx context.Context) (dispatch.Health, error) {
+			return dispatch.ReadHealth(ctx, a.DB, a.Redis, a.Queue, a.Cfg.RedisPrefix)
+		},
 	}, a.Cfg, a.Log), hub, nil
 }
 

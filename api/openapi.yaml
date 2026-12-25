@@ -347,6 +347,7 @@ paths:
       responses: { "201": { description: Created } }
   /healthz: { get: { tags: [System], summary: Process is alive, security: [], responses: { "200": { description: OK } } } }
   /readyz: { get: { tags: [System], summary: PostgreSQL and Redis are reachable, security: [], responses: { "200": { description: Ready }, "503": { description: Not ready } } } }
+  /workerz: { get: { tags: [System], summary: "Live workers, queue backlog and dead letters; 503 if no worker is running", security: [], responses: { "200": { description: A worker is running }, "503": { description: No worker } } } }
   /metrics: { get: { tags: [System], summary: Prometheus metrics, security: [], responses: { "200": { description: OK } } } }
 components:
   securitySchemes:

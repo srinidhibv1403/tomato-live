@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/chi/v5/middleware"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	"tomatolive/api"
@@ -26,18 +27,19 @@ import (
 
 // Deps are the services the HTTP layer exposes.
 type Deps struct {
-	Tokens    *auth.Tokens
-	Accounts  *accounts.Service
-	Orders    *orders.Service
-	Payments  *payments.Service
-	Locations *riders.LocationStore
-	Offers    *riders.Offers
-	Engine    *dispatch.Engine
-	Tracker   *tracking.Tracker
-	Support   *support.Service
-	Analytics *analytics.Service
-	Eval      *evalhooks.Service
-	Ready     func(context.Context) map[string]string // dependency name -> "ok" or a problem
+	Tokens       *auth.Tokens
+	Accounts     *accounts.Service
+	Orders       *orders.Service
+	Payments     *payments.Service
+	Locations    *riders.LocationStore
+	Offers       *riders.Offers
+	Engine       *dispatch.Engine
+	Tracker      *tracking.Tracker
+	Support      *support.Service
+	Analytics    *analytics.Service
+	Eval         *evalhooks.Service
+	WorkerHealth func(context.Context) (dispatch.Health, error)
+	Ready        func(context.Context) map[string]string // dependency name -> "ok" or a problem
 }
 
 type API struct {
@@ -69,6 +71,7 @@ func New(d Deps, cfg config.Config, log *slog.Logger) chi.Router {
 	)
 	r := chi.NewRouter()
 	r.Use(a.observe)
+	r.Use(middleware.GetHead) // uptime monitors often send HEAD
 	r.NotFound(func(w http.ResponseWriter, r *http.Request) {
 		a.fail(w, r, domain.E(404, "NOT_FOUND", "No such endpoint."))
 	})
@@ -87,6 +90,7 @@ func New(d Deps, cfg config.Config, log *slog.Logger) chi.Router {
 		r.Get("/", func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, "/docs", http.StatusFound) })
 		r.Get("/healthz", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, 200, map[string]string{"status": "ok"}) })
 		r.Get("/readyz", a.ready)
+		r.With(a.limitByIP(a.ipLimit)).Get("/workerz", a.workerz)
 		r.Method(http.MethodGet, "/metrics", promhttp.Handler())
 		r.Get("/openapi.yaml", serveStatic("application/yaml", api.Spec))
 		r.Get("/docs", serveStatic("text/html; charset=utf-8", api.DocsHTML))

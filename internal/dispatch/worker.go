@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -22,6 +23,8 @@ const (
 	maxDeliveries  = 5
 	enqueueLease   = 15 * time.Second
 	processTimeout = 10 * time.Second
+	beatEvery      = 5 * time.Second
+	beatTTL        = 20 * time.Second
 )
 
 // Worker runs the background side of the system: a fixed pool of dispatch
@@ -35,11 +38,13 @@ type Worker struct {
 	cfg    config.Config
 	log    *slog.Logger
 	name   string
+	errors atomic.Int64
 }
 
 func NewWorker(db *pgxpool.Pool, rdb *redis.Client, e *Engine, q *Queue, l *riders.LocationStore, cfg config.Config, log *slog.Logger) *Worker {
 	host, _ := os.Hostname()
-	return &Worker{db, rdb, e, q, l, cfg, log, fmt.Sprintf("%s-%s", host, uuid.NewString()[:8])}
+	return &Worker{db: db, rdb: rdb, engine: e, queue: q, locs: l, cfg: cfg, log: log,
+		name: fmt.Sprintf("%s-%s", host, uuid.NewString()[:8])}
 }
 
 // Run blocks until ctx is cancelled and in-flight messages have finished.
@@ -48,10 +53,12 @@ func (w *Worker) Run(ctx context.Context) error {
 		return err
 	}
 	var wg sync.WaitGroup
+	_ = w.beat(ctx)
 	for i := range w.cfg.DispatchWorkers {
 		wg.Go(func() { w.consume(ctx, fmt.Sprintf("%s-%d", w.name, i)) })
 	}
 	wg.Go(func() { w.every(ctx, w.cfg.SchedulerTick, "scheduler", w.schedule) })
+	wg.Go(func() { w.every(ctx, beatEvery, "heartbeat", w.beat) })
 	wg.Go(func() { w.every(ctx, w.cfg.ReclaimIdle/3, "reclaimer", w.reclaim) })
 	wg.Go(func() { w.every(ctx, 15*time.Second, "janitor", w.janitor) })
 	wg.Go(func() { w.every(ctx, 5*time.Second, "history", w.persistHistory) })
@@ -113,6 +120,7 @@ func (w *Worker) handle(ctx context.Context, m redis.XMessage) {
 	out, err := w.engine.Process(ctx, id)
 	platform.DispatchDuration.Observe(time.Since(start).Seconds())
 	if err != nil {
+		w.errors.Add(1)
 		platform.DispatchOutcomes.WithLabelValues("error").Inc()
 		w.log.Error("dispatch failed; will retry", "order_id", id, "err", err)
 		return
@@ -174,6 +182,54 @@ func (w *Worker) schedule(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// beat proves that this worker's loops are running. It first runs the
+// scheduler's own database round trip, so a worker that is alive but cannot
+// reach PostgreSQL does not look healthy.
+func (w *Worker) beat(ctx context.Context) error {
+	if err := w.db.Ping(ctx); err != nil {
+		return err
+	}
+	return w.rdb.Set(ctx, w.cfg.RedisPrefix+"worker:"+w.name, w.errors.Load(), beatTTL).Err()
+}
+
+// Health is what operators and the simulator can see of the worker side.
+type Health struct {
+	Workers        int   `json:"workers"`
+	DispatchErrors int64 `json:"dispatch_errors"` // since the live workers started
+	Backlog        int   `json:"jobs_overdue"`    // due for over five seconds and not picked up
+	Unacked        int64 `json:"messages_unacked"`
+	DeadLetters    int64 `json:"dead_letters"`
+}
+
+// ReadHealth collects Health from any process.
+func ReadHealth(ctx context.Context, db *pgxpool.Pool, rdb *redis.Client, q *Queue, prefix string) (h Health, err error) {
+	var keys []string
+	it := rdb.Scan(ctx, 0, prefix+"worker:*", 500).Iterator()
+	for it.Next(ctx) {
+		keys = append(keys, it.Val())
+	}
+	if err = it.Err(); err != nil {
+		return h, err
+	}
+	for _, k := range keys {
+		n, err := rdb.Get(ctx, k).Int64()
+		if err == redis.Nil {
+			continue // expired between the two commands
+		}
+		if err != nil {
+			return h, err
+		}
+		h.Workers++
+		h.DispatchErrors += n
+	}
+	if h.Unacked, h.DeadLetters, err = q.Stats(ctx); err != nil {
+		return h, err
+	}
+	err = db.QueryRow(ctx, `SELECT count(*)::int FROM dispatch_jobs WHERE status IN ('QUEUED','OFFERED','WAITING')
+		AND next_attempt_at < now() - interval '5 seconds'`).Scan(&h.Backlog)
+	return h, err
 }
 
 func (w *Worker) janitor(ctx context.Context) error {

@@ -91,6 +91,17 @@ func (a *API) ready(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, status, map[string]any{"ready": status == http.StatusOK, "checks": checks})
 }
 
+// workerz is separate from readyz on purpose: a stopped worker must alert
+// operators, but must not take a healthy API out of the load balancer.
+func (a *API) workerz(w http.ResponseWriter, r *http.Request) {
+	h, err := a.WorkerHealth(r.Context())
+	status := http.StatusOK
+	if h.Workers == 0 {
+		status = http.StatusServiceUnavailable
+	}
+	a.respond(w, r, status, h, err)
+}
+
 // ---- accounts ----
 
 type session struct {
