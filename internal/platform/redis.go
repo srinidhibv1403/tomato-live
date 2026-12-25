@@ -15,6 +15,10 @@ func OpenRedis(ctx context.Context, url string, poolSize int) (*redis.Client, er
 	}
 	opt.PoolSize = poolSize
 	opt.DialTimeout = 5 * time.Second
+	// Obey the caller's deadline, so that an unreachable Redis cannot hold a
+	// request. The client itself retries network errors up to three times, with
+	// exponential backoff and jitter (8 to 512 ms).
+	opt.ContextTimeoutEnabled = true
 	c := redis.NewClient(opt)
 	if err := c.Ping(ctx).Err(); err != nil {
 		c.Close()

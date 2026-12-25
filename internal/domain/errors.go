@@ -29,6 +29,7 @@ var (
 	ErrNotDispatching = E(409, "ORDER_NOT_DISPATCHABLE", "This order is no longer available for dispatch.")
 	ErrCapacity       = E(409, "RIDER_CAPACITY_EXCEEDED", "Rider has no free capacity.")
 	ErrUnpaid         = E(409, "PAYMENT_NOT_VERIFIED", "The order cannot be accepted until its payment is verified.")
+	ErrLocationDown   = E(503, "LOCATION_UNAVAILABLE", "The location was not stored. Please send it again.")
 	ErrStaleLocation  = E(409, "STALE_LOCATION", "A newer location is already stored, or this one is too old.")
 )
 

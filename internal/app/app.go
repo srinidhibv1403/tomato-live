@@ -12,6 +12,8 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/redis/go-redis/v9"
 
 	"tomatolive/internal/accounts"
@@ -87,24 +89,28 @@ func (a *App) API(ctx context.Context, provider support.Provider) (chi.Router, *
 		return nil, nil, err
 	}
 	hub := tracking.NewHub(a.Redis, a.Cfg.RedisPrefix, a.Log)
-	eta := tracking.NewEstimator(a.DB, a.Locations, a.Cfg.AvgSpeedKMH)
+	eta := tracking.NewEstimator(a.DB, a.Locations, a.Cfg.AvgSpeedKMH, a.Cfg.SilentAfter)
 	ord := orders.NewService(a.DB, a.Notifier, a.Queue, a.Log)
 	reports := analytics.NewService(a.DB, a.Locations, a.Queue, a.Cfg.AvgSpeedKMH)
 	tokens := auth.NewTokens(a.Cfg.JWTSecret, a.Cfg.JWTTTL)
+	health := func(ctx context.Context) (dispatch.Health, error) {
+		return dispatch.ReadHealth(ctx, a.DB, a.Redis, a.Queue, a.Cfg.RedisPrefix)
+	}
+	state := prometheus.NewRegistry() // per App, because it reads this App's stores
+	state.MustRegister(dispatch.NewCollector(a.DB, a.Locations, health, a.Log))
 	return httpapi.New(httpapi.Deps{
 		Tokens: tokens, Accounts: acc, Orders: ord,
-		Payments:  payments.NewService(a.DB, a.Notifier, a.Cfg.WebhookSecret, a.Cfg.WebhookTolerance, a.Log),
-		Locations: a.Locations,
-		Offers:    riders.NewOffers(a.DB, a.Notifier, a.Queue),
-		Engine:    a.Engine,
-		Tracker:   tracking.NewTracker(a.DB, hub, eta),
-		Support:   support.NewService(a.DB, ord, eta, reports, provider, a.Cfg.LLMTimeout, a.Log),
-		Analytics: reports,
-		Eval:      evalhooks.NewService(a.DB, a.Locations, tokens),
-		Ready:     a.Ready,
-		WorkerHealth: func(ctx context.Context) (dispatch.Health, error) {
-			return dispatch.ReadHealth(ctx, a.DB, a.Redis, a.Queue, a.Cfg.RedisPrefix)
-		},
+		Payments:     payments.NewService(a.DB, a.Notifier, a.Cfg.WebhookSecret, a.Cfg.WebhookTolerance, a.Log),
+		Locations:    a.Locations,
+		Offers:       riders.NewOffers(a.DB, a.Notifier, a.Queue),
+		Engine:       a.Engine,
+		Tracker:      tracking.NewTracker(a.DB, hub, eta),
+		Support:      support.NewService(a.DB, ord, eta, reports, provider, a.Cfg.LLMTimeout, a.Log),
+		Analytics:    reports,
+		Eval:         evalhooks.NewService(a.DB, a.Locations, tokens),
+		Ready:        a.Ready,
+		WorkerHealth: health,
+		Metrics:      promhttp.HandlerFor(prometheus.Gatherers{prometheus.DefaultGatherer, state}, promhttp.HandlerOpts{}),
 	}, a.Cfg, a.Log), hub, nil
 }
 

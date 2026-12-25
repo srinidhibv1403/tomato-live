@@ -25,6 +25,7 @@ import (
 	"tomatolive/internal/config"
 	"tomatolive/internal/domain"
 	"tomatolive/internal/events"
+	"tomatolive/internal/platform"
 	"tomatolive/internal/riders"
 )
 
@@ -61,9 +62,10 @@ func (e *Engine) Process(ctx context.Context, orderID uuid.UUID) (Outcome, error
 
 	var pickup domain.Point
 	var attempts int
-	err := e.db.QueryRow(ctx, `SELECT r.lat, r.lng, j.attempts FROM orders o
+	var hadOffer bool
+	err := e.db.QueryRow(ctx, `SELECT r.lat, r.lng, j.attempts, j.first_offer_at IS NOT NULL FROM orders o
 		JOIN restaurants r ON r.id = o.restaurant_id JOIN dispatch_jobs j ON j.order_id = o.id
-		WHERE o.id = $1`, orderID).Scan(&pickup.Lat, &pickup.Lng, &attempts)
+		WHERE o.id = $1`, orderID).Scan(&pickup.Lat, &pickup.Lng, &attempts, &hadOffer)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return NotNeeded, nil
 	}
@@ -80,23 +82,34 @@ func (e *Engine) Process(ctx context.Context, orderID uuid.UUID) (Outcome, error
 		return "", err
 	}
 
-	var out Outcome
-	var rider uuid.UUID
+	at := Attempt{Retry: attempts, RadiusKM: radius}
 	err = pgx.BeginFunc(ctx, e.db, func(tx pgx.Tx) (err error) {
-		out, rider, err = e.offerNext(ctx, tx, orderID, pickup, radius, cands)
-		return err
+		at.Outcome, err = e.offerNext(ctx, tx, orderID, pickup, cands, &at)
+		if err != nil {
+			return err
+		}
+		return e.record(ctx, tx, orderID, &at)
 	})
 	if err != nil {
 		return "", err
 	}
-	if out == Offered {
-		e.notify.Notify(ctx, events.OfferTopic(rider))
+	if at.Outcome == Offered {
+		if !hadOffer {
+			platform.FirstOfferLatency.Observe(float64(at.SinceReadyMS) / 1000)
+		}
+		e.notify.Notify(ctx, events.OfferTopic(*at.RiderID))
 	}
-	return out, nil
+	if at.decided() {
+		e.log.Info("dispatch decision", "order_id", orderID, "outcome", at.Outcome, "retry", at.Retry, "radius_km", radius,
+			"candidates", at.Total, "results", at.tally, "rider_id", at.RiderID, "offer_id", at.OfferID,
+			"offer_expires_at", at.OfferExpiresAt, "since_ready_ms", at.SinceReadyMS)
+	}
+	return at.Outcome, nil
 }
 
 func (e *Engine) expireIfDue(ctx context.Context, orderID uuid.UUID) error {
-	return pgx.BeginFunc(ctx, e.db, func(tx pgx.Tx) error {
+	expired := false
+	err := pgx.BeginFunc(ctx, e.db, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `SELECT 1 FROM orders WHERE id = $1 FOR UPDATE`, orderID); err != nil {
 			return err
 		}
@@ -113,19 +126,24 @@ func (e *Engine) expireIfDue(ctx context.Context, orderID uuid.UUID) error {
 		if err != nil || !ok {
 			return err
 		}
+		expired = true
 		return events.Append(ctx, tx, orderID, events.OfferExpired, map[string]any{"rider_id": rider})
 	})
+	if err == nil && expired {
+		platform.OffersExpired.Inc()
+	}
+	return err
 }
 
 // offerNext runs with the order row locked, so of any number of concurrent
 // workers one creates the offer and the rest see it and stop.
 func (e *Engine) offerNext(ctx context.Context, tx pgx.Tx, orderID uuid.UUID, pickup domain.Point,
-	radius float64, cands []riders.Candidate) (Outcome, uuid.UUID, error) {
+	cands []riders.Candidate, at *Attempt) (Outcome, error) {
 	var status domain.Status
 	var drop domain.Point
 	if err := tx.QueryRow(ctx, `SELECT status, drop_lat, drop_lng FROM orders WHERE id = $1 FOR UPDATE`,
 		orderID).Scan(&status, &drop.Lat, &drop.Lng); err != nil {
-		return "", uuid.Nil, err
+		return "", err
 	}
 	var assigned bool
 	var liveUntil *time.Time
@@ -133,39 +151,42 @@ func (e *Engine) offerNext(ctx context.Context, tx pgx.Tx, orderID uuid.UUID, pi
 		EXISTS (SELECT 1 FROM rider_assignments WHERE order_id = $1 AND status <> 'CANCELLED'),
 		(SELECT expires_at FROM rider_offers WHERE order_id = $1 AND status = 'PENDING')`,
 		orderID).Scan(&assigned, &liveUntil); err != nil {
-		return "", uuid.Nil, err
+		return "", err
 	}
 	if status != domain.Ready || assigned {
-		return NotNeeded, uuid.Nil, setJob(ctx, tx, orderID, `status = 'DONE'`)
+		return NotNeeded, setJob(ctx, tx, orderID, `status = 'DONE'`)
 	}
 	if liveUntil != nil {
-		return Outstanding, uuid.Nil, setJob(ctx, tx, orderID, `status = 'OFFERED', next_attempt_at = $2`, *liveUntil)
+		return Outstanding, setJob(ctx, tx, orderID, `status = 'OFFERED', next_attempt_at = $2`, *liveUntil)
 	}
 
 	known, err := e.eligible(ctx, tx, orderID, cands)
 	if err != nil {
-		return "", uuid.Nil, err
+		return "", err
 	}
 	ranked := rank(cands, known, pickup, drop, e.cfg.Weights, e.cfg.AvgSpeedKMH, e.cfg.HeartbeatTTL,
 		e.cfg.SilentAfter, e.cfg.Strategy != "scored", e.cfg.BatchingEnabled, time.Now())
+	at.observe(cands, known, ranked)
 	for i, s := range ranked {
 		// eligible() read without locks; the reservation is the real decision.
 		ok, err := riders.TryReserve(ctx, tx, s.RiderID)
 		if err != nil {
-			return "", uuid.Nil, err
+			return "", err
 		}
 		if !ok {
-			continue // another order took the last slot a moment ago
+			at.result[s.RiderID] = "slot_just_taken" // by another order, a moment ago
+			continue
 		}
-		return Offered, s.RiderID, e.createOffer(ctx, tx, orderID, radius, len(cands), ranked[i:])
+		at.result[s.RiderID] = "selected"
+		return Offered, e.createOffer(ctx, tx, orderID, at, ranked[i:])
 	}
 	return e.backOff(ctx, tx, orderID)
 }
 
-func (e *Engine) createOffer(ctx context.Context, tx pgx.Tx, orderID uuid.UUID, radius float64, considered int, ranked []Scored) error {
+func (e *Engine) createOffer(ctx context.Context, tx pgx.Tx, orderID uuid.UUID, at *Attempt, ranked []Scored) error {
 	win := ranked[0]
 	decision, err := json.Marshal(map[string]any{
-		"strategy": e.cfg.Strategy, "radius_km": radius, "online_riders_considered": considered, "eligible_riders": len(ranked),
+		"strategy": e.cfg.Strategy, "radius_km": at.RadiusKM, "online_riders_considered": at.online, "eligible_riders": len(ranked),
 		"weights": e.cfg.Weights, "chosen": win, "runners_up": ranked[1:min(len(ranked), 4)],
 	})
 	if err != nil {
@@ -178,6 +199,7 @@ func (e *Engine) createOffer(ctx context.Context, tx pgx.Tx, orderID uuid.UUID, 
 		offerID, orderID, win.RiderID, e.cfg.OfferTTL, decision).Scan(&expires); err != nil {
 		return err
 	}
+	at.RiderID, at.OfferID, at.OfferExpiresAt = &win.RiderID, &offerID, &expires
 	// next_attempt_at doubles as the expiry timer: no goroutine sleeps for 30s,
 	// so a crashed worker loses no timers.
 	if err := setJob(ctx, tx, orderID, `status = 'OFFERED', attempts = 0, next_attempt_at = $2,
@@ -189,20 +211,20 @@ func (e *Engine) createOffer(ctx context.Context, tx pgx.Tx, orderID uuid.UUID, 
 }
 
 // backOff schedules a retry (1s, 2s, 4s, then every 5s) or gives up.
-func (e *Engine) backOff(ctx context.Context, tx pgx.Tx, orderID uuid.UUID) (Outcome, uuid.UUID, error) {
+func (e *Engine) backOff(ctx context.Context, tx pgx.Tx, orderID uuid.UUID) (Outcome, error) {
 	var attempts int
 	if err := tx.QueryRow(ctx, `UPDATE dispatch_jobs SET status = 'WAITING', attempts = attempts + 1, updated_at = now(),
 		next_attempt_at = clock_timestamp() + make_interval(secs => LEAST(power(2, LEAST(attempts, 10)), 5))
 		WHERE order_id = $1 RETURNING attempts`, orderID).Scan(&attempts); err != nil {
-		return "", uuid.Nil, err
+		return "", err
 	}
 	if attempts < e.cfg.MaxAttempts {
-		return NoRider, uuid.Nil, nil
+		return NoRider, nil
 	}
 	if err := setJob(ctx, tx, orderID, `status = 'FAILED', last_error = 'no eligible rider'`); err != nil {
-		return "", uuid.Nil, err
+		return "", err
 	}
-	return GaveUp, uuid.Nil, events.Append(ctx, tx, orderID, events.DispatchFailed, map[string]any{"attempts": attempts})
+	return GaveUp, events.Append(ctx, tx, orderID, events.DispatchFailed, map[string]any{"attempts": attempts})
 }
 
 func setJob(ctx context.Context, tx pgx.Tx, orderID uuid.UUID, set string, args ...any) error {
@@ -211,7 +233,8 @@ func setJob(ctx context.Context, tx pgx.Tx, orderID uuid.UUID, set string, args 
 	return err
 }
 
-// eligible loads, in one query, the candidates that may be offered this order.
+// eligible loads, in one query, what PostgreSQL knows about the candidates and
+// why some of them may not be offered this order.
 func (e *Engine) eligible(ctx context.Context, tx pgx.Tx, orderID uuid.UUID, cands []riders.Candidate) (map[uuid.UUID]facts, error) {
 	ids := make([]uuid.UUID, len(cands))
 	for i, c := range cands {
@@ -220,16 +243,20 @@ func (e *Engine) eligible(ctx context.Context, tx pgx.Tx, orderID uuid.UUID, can
 	rows, err := tx.Query(ctx, `
 		SELECT r.id, r.capacity, r.reserved_slots, r.offers_total, r.offers_accepted, act.n,
 		       CASE WHEN act.n = 1 THEN act.status END, COALESCE(act.plat,0), COALESCE(act.plng,0),
-		       COALESCE(act.dlat,0), COALESCE(act.dlng,0)
+		       COALESCE(act.dlat,0), COALESCE(act.dlng,0),
+		       CASE WHEN NOT r.is_active THEN 'inactive' WHEN tried.declined THEN 'declined_this_order'
+		            WHEN tried.missed THEN 'missed_this_order' WHEN r.reserved_slots >= r.capacity THEN 'at_capacity' ELSE '' END
 		FROM riders r
+		LEFT JOIN (
+			SELECT f.rider_id, bool_or(f.status = 'REJECTED') AS declined,
+			       bool_or(f.status = 'EXPIRED' AND f.resolved_at > now() - $3::interval) AS missed
+			FROM rider_offers f WHERE f.order_id = $2 GROUP BY 1) tried ON tried.rider_id = r.id
 		CROSS JOIN LATERAL (
 			SELECT count(*)::int AS n, min(o.status) AS status, min(rs.lat) AS plat, min(rs.lng) AS plng,
 			       min(o.drop_lat) AS dlat, min(o.drop_lng) AS dlng
 			FROM rider_assignments a JOIN orders o ON o.id = a.order_id JOIN restaurants rs ON rs.id = o.restaurant_id
 			WHERE a.rider_id = r.id AND a.status = 'ACTIVE') act
-		WHERE r.id = ANY($1) AND r.is_active AND r.reserved_slots < r.capacity
-		  AND NOT EXISTS (SELECT 1 FROM rider_offers f WHERE f.order_id = $2 AND f.rider_id = r.id
-			AND (f.status = 'REJECTED' OR (f.status = 'EXPIRED' AND f.resolved_at > now() - $3::interval)))`,
+		WHERE r.id = ANY($1)`,
 		ids, orderID, e.cfg.RiderCooldown)
 	if err != nil {
 		return nil, err
@@ -240,7 +267,7 @@ func (e *Engine) eligible(ctx context.Context, tx pgx.Tx, orderID uuid.UUID, can
 		var id uuid.UUID
 		var f facts
 		if err := rows.Scan(&id, &f.Capacity, &f.Reserved, &f.OffersTotal, &f.OffersDone, &f.ActiveOrders,
-			&f.OtherStatus, &f.OtherPickup.Lat, &f.OtherPickup.Lng, &f.Drop.Lat, &f.Drop.Lng); err != nil {
+			&f.OtherStatus, &f.OtherPickup.Lat, &f.OtherPickup.Lng, &f.Drop.Lat, &f.Drop.Lng, &f.Excluded); err != nil {
 			return nil, err
 		}
 		out[id] = f
@@ -265,12 +292,13 @@ type Decision struct {
 	Status    string          `json:"status"`
 	CreatedAt time.Time       `json:"created_at"`
 	ExpiresAt time.Time       `json:"expires_at"`
+	Resolved  *time.Time      `json:"resolved_at"` // when it was accepted, rejected, expired or cancelled
 	Decision  json.RawMessage `json:"decision"`
 }
 
 // Explain lists every dispatch decision taken for an order.
 func (e *Engine) Explain(ctx context.Context, orderID uuid.UUID) ([]Decision, error) {
-	rows, err := e.db.Query(ctx, `SELECT id, rider_id, status, created_at, expires_at, decision
+	rows, err := e.db.Query(ctx, `SELECT id, rider_id, status, created_at, expires_at, resolved_at, decision
 		FROM rider_offers WHERE order_id = $1 ORDER BY created_at`, orderID)
 	if err != nil {
 		return nil, err

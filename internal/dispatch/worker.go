@@ -2,6 +2,7 @@ package dispatch
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -39,6 +40,8 @@ type Worker struct {
 	log    *slog.Logger
 	name   string
 	errors atomic.Int64
+	lastOK atomic.Int64 // unix ms of the last message processed without error
+	beatAt atomic.Int64 // unix ms of the last heartbeat that reached both stores
 }
 
 func NewWorker(db *pgxpool.Pool, rdb *redis.Client, e *Engine, q *Queue, l *riders.LocationStore, cfg config.Config, log *slog.Logger) *Worker {
@@ -50,7 +53,8 @@ func NewWorker(db *pgxpool.Pool, rdb *redis.Client, e *Engine, q *Queue, l *ride
 // Run blocks until ctx is cancelled and in-flight messages have finished.
 func (w *Worker) Run(ctx context.Context) error {
 	if err := w.queue.ensureGroup(ctx); err != nil {
-		return err
+		// Not fatal: read() creates the group once Redis is back.
+		w.log.Warn("starting without Redis", "err", err)
 	}
 	var wg sync.WaitGroup
 	_ = w.beat(ctx)
@@ -106,7 +110,7 @@ func (w *Worker) consume(ctx context.Context, consumer string) {
 
 // handle acknowledges only after Process has committed. On error or crash the
 // message stays pending and reclaim() picks it up.
-func (w *Worker) handle(ctx context.Context, m redis.XMessage) {
+func (w *Worker) handle(ctx context.Context, m redis.XMessage) (done bool) {
 	// Shutdown must not abort a half-finished dispatch.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), processTimeout)
 	defer cancel()
@@ -114,7 +118,7 @@ func (w *Worker) handle(ctx context.Context, m redis.XMessage) {
 	id, err := uuid.Parse(raw)
 	if err != nil {
 		w.bury(ctx, m, "malformed order id")
-		return
+		return true
 	}
 	start := time.Now()
 	out, err := w.engine.Process(ctx, id)
@@ -123,13 +127,18 @@ func (w *Worker) handle(ctx context.Context, m redis.XMessage) {
 		w.errors.Add(1)
 		platform.DispatchOutcomes.WithLabelValues("error").Inc()
 		w.log.Error("dispatch failed; will retry", "order_id", id, "err", err)
-		return
+		return false
+	}
+	w.lastOK.Store(time.Now().UnixMilli())
+	if out == Outstanding || out == NotNeeded {
+		platform.DuplicateDeliveries.WithLabelValues("nothing_to_do").Inc()
 	}
 	platform.DispatchOutcomes.WithLabelValues(string(out)).Inc()
 	w.log.Info("dispatch", "order_id", id, "outcome", out, "ms", time.Since(start).Milliseconds())
 	if err := w.queue.ack(ctx, m.ID); err != nil {
 		w.log.Warn("ack failed; message will be redelivered", "err", err)
 	}
+	return true
 }
 
 func (w *Worker) bury(ctx context.Context, m redis.XMessage, reason string) {
@@ -144,9 +153,16 @@ func (w *Worker) reclaim(ctx context.Context) error {
 	live, poison, err := w.queue.reclaim(ctx, w.name+"-0", w.cfg.ReclaimIdle, maxDeliveries)
 	for _, m := range live {
 		w.log.Warn("reclaimed message from dead consumer", "message_id", m.ID)
+		platform.DuplicateDeliveries.WithLabelValues("redelivered").Inc()
 		w.handle(ctx, m)
 	}
 	for _, m := range poison {
+		// One last try. Earlier failures may have been an outage that is over by
+		// now, and a healthy order must not be given up because of that.
+		platform.DuplicateDeliveries.WithLabelValues("redelivered").Inc()
+		if w.handle(ctx, m) {
+			continue
+		}
 		w.bury(ctx, m, "too many deliveries")
 		if id, ok := m.Values["order_id"].(string); ok {
 			_, e := w.db.Exec(ctx, `UPDATE dispatch_jobs SET status = 'FAILED', last_error = 'dead-lettered', updated_at = now()
@@ -159,29 +175,50 @@ func (w *Worker) reclaim(ctx context.Context) error {
 	return err
 }
 
-// schedule turns due jobs into stream messages. This one indexed query drives
-// offer expiry, retries, and recovery of enqueues lost to a Redis outage.
-// Pushing next_attempt_at forward is a lease: if the message is lost, the job
-// becomes due again. SKIP LOCKED lets several workers share the load.
+// schedule is the outbox publisher: it turns due jobs, which were committed
+// together with the order, into stream messages. This one indexed query drives
+// offer expiry, retries, and recovery of messages lost to a crash or a Redis
+// outage. Pushing next_attempt_at forward is a lease: if this process dies
+// before publishing, the job becomes due again. SKIP LOCKED lets several
+// publishers share the load without publishing the same job twice.
 func (w *Worker) schedule(ctx context.Context) error {
 	rows, err := w.db.Query(ctx, `UPDATE dispatch_jobs SET next_attempt_at = now() + $1::interval
 		WHERE order_id IN (SELECT order_id FROM dispatch_jobs
 			WHERE status IN ('QUEUED','OFFERED','WAITING') AND next_attempt_at <= now()
 			ORDER BY next_attempt_at LIMIT 200 FOR UPDATE SKIP LOCKED)
-		RETURNING order_id`, enqueueLease)
+		RETURNING order_id, publish_failures > 0`, enqueueLease)
 	if err != nil {
 		return err
 	}
-	ids, err := pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
-	if err != nil {
+	var ids, recovered []uuid.UUID
+	var id uuid.UUID
+	var failedBefore bool
+	if _, err = pgx.ForEachRow(rows, []any{&id, &failedBefore}, func() error {
+		ids = append(ids, id)
+		if failedBefore {
+			recovered = append(recovered, id)
+		}
+		return nil
+	}); err != nil {
 		return err
 	}
-	for _, id := range ids {
+	for i, id := range ids {
 		if err := w.queue.Enqueue(ctx, id); err != nil {
-			return err
+			// Redis is unreachable, so the rest would fail too. Give the leases
+			// back early: retry after 0.5, 1, 2, 4, then every 5 s, with jitter.
+			rest := ids[i:]
+			platform.PublishFailures.Add(float64(len(rest)))
+			_, dbErr := w.db.Exec(ctx, `UPDATE dispatch_jobs SET publish_failures = publish_failures + 1, last_error = $2,
+				next_attempt_at = now() + make_interval(secs => LEAST(0.5 * power(2, LEAST(publish_failures, 10)), 5) * (0.8 + 0.4 * random()))
+				WHERE order_id = ANY($1) AND status IN ('QUEUED','OFFERED','WAITING')`, rest, "publish: "+err.Error())
+			return errors.Join(err, dbErr)
 		}
 	}
-	return nil
+	if len(recovered) > 0 {
+		_, err = w.db.Exec(ctx, `UPDATE dispatch_jobs SET publish_failures = 0, last_error = NULL
+			WHERE order_id = ANY($1) AND status <> 'FAILED'`, recovered)
+	}
+	return err
 }
 
 // beat proves that this worker's loops are running. It first runs the
@@ -191,45 +228,23 @@ func (w *Worker) beat(ctx context.Context) error {
 	if err := w.db.Ping(ctx); err != nil {
 		return err
 	}
-	return w.rdb.Set(ctx, w.cfg.RedisPrefix+"worker:"+w.name, w.errors.Load(), beatTTL).Err()
+	now := time.Now().UnixMilli()
+	_, err := w.rdb.Pipelined(ctx, func(p redis.Pipeliner) error {
+		p.Set(ctx, w.cfg.RedisPrefix+"worker:"+w.name, w.errors.Load(), beatTTL)
+		if ok := w.lastOK.Load(); ok > 0 { // several workers: the latest wins
+			p.ZAddGT(ctx, w.cfg.RedisPrefix+"processed", redis.Z{Score: float64(ok), Member: "last"})
+		}
+		return nil
+	})
+	if err == nil {
+		w.beatAt.Store(now)
+	}
+	return err
 }
 
-// Health is what operators and the simulator can see of the worker side.
-type Health struct {
-	Workers        int   `json:"workers"`
-	DispatchErrors int64 `json:"dispatch_errors"` // since the live workers started
-	Backlog        int   `json:"jobs_overdue"`    // due for over five seconds and not picked up
-	Unacked        int64 `json:"messages_unacked"`
-	DeadLetters    int64 `json:"dead_letters"`
-}
-
-// ReadHealth collects Health from any process.
-func ReadHealth(ctx context.Context, db *pgxpool.Pool, rdb *redis.Client, q *Queue, prefix string) (h Health, err error) {
-	var keys []string
-	it := rdb.Scan(ctx, 0, prefix+"worker:*", 500).Iterator()
-	for it.Next(ctx) {
-		keys = append(keys, it.Val())
-	}
-	if err = it.Err(); err != nil {
-		return h, err
-	}
-	for _, k := range keys {
-		n, err := rdb.Get(ctx, k).Int64()
-		if err == redis.Nil {
-			continue // expired between the two commands
-		}
-		if err != nil {
-			return h, err
-		}
-		h.Workers++
-		h.DispatchErrors += n
-	}
-	if h.Unacked, h.DeadLetters, err = q.Stats(ctx); err != nil {
-		return h, err
-	}
-	err = db.QueryRow(ctx, `SELECT count(*)::int FROM dispatch_jobs WHERE status IN ('QUEUED','OFFERED','WAITING')
-		AND next_attempt_at < now() - interval '5 seconds'`).Scan(&h.Backlog)
-	return h, err
+// Healthy reports whether this worker's loops are turning and both stores answer.
+func (w *Worker) Healthy() bool {
+	return time.Since(time.UnixMilli(w.beatAt.Load())) < beatTTL
 }
 
 func (w *Worker) janitor(ctx context.Context) error {
@@ -238,6 +253,11 @@ func (w *Worker) janitor(ctx context.Context) error {
 	}
 	_, err := w.db.Exec(ctx, `DELETE FROM rider_locations WHERE ctid IN
 		(SELECT ctid FROM rider_locations WHERE recorded_at < now() - interval '7 days' LIMIT 5000)`)
+	if err != nil {
+		return err
+	}
+	_, err = w.db.Exec(ctx, `DELETE FROM dispatch_attempts WHERE ctid IN
+		(SELECT ctid FROM dispatch_attempts WHERE created_at < now() - interval '7 days' LIMIT 5000)`)
 	return err
 }
 

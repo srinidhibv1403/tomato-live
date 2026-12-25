@@ -10,10 +10,12 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	"tomatolive/internal/app"
 	"tomatolive/internal/config"
+	"tomatolive/internal/platform"
 )
 
 func main() {
@@ -37,14 +39,20 @@ func run(log *slog.Logger) error {
 	}
 	defer a.Close()
 
+	worker := a.Worker()
 	mux := http.NewServeMux()
-	mux.Handle("GET /metrics", promhttp.Handler())
+	mux.Handle("GET /metrics", promhttp.HandlerFor(
+		prometheus.Gatherers{prometheus.DefaultGatherer, platform.WorkerMetrics}, promhttp.HandlerOpts{}))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		for _, v := range a.Ready(r.Context()) {
 			if v != "ok" {
 				w.WriteHeader(http.StatusServiceUnavailable)
 				return
 			}
+		}
+		if !worker.Healthy() { // connected, but the loops are not turning
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
 		}
 		w.WriteHeader(http.StatusOK)
 	})
@@ -53,5 +61,5 @@ func run(log *slog.Logger) error {
 			log.Error("worker health server stopped", "err", err) // dispatch keeps running
 		}
 	}()
-	return a.Worker().Run(ctx)
+	return worker.Run(ctx)
 }

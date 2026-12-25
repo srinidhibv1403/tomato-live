@@ -157,11 +157,10 @@ func (s *Service) DelayFor(ctx context.Context, o domain.Order) (Delay, error) {
 		return Delay{}, err
 	}
 	if o.RiderID != nil {
+		// If Redis is down the position is simply unknown; the recorded
+		// timestamps still explain most delays.
 		loc, err := s.locs.Get(ctx, *o.RiderID)
-		if err != nil {
-			return Delay{}, err
-		}
-		f.LocationKnown, f.RiderOnline = true, loc != nil
+		f.LocationKnown, f.RiderOnline = err == nil, loc != nil
 	}
 	return Classify(f), nil
 }

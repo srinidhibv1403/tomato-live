@@ -8,7 +8,6 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
-	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	"tomatolive/api"
 	"tomatolive/internal/accounts"
@@ -38,6 +37,7 @@ type Deps struct {
 	Support      *support.Service
 	Analytics    *analytics.Service
 	Eval         *evalhooks.Service
+	Metrics      http.Handler
 	WorkerHealth func(context.Context) (dispatch.Health, error)
 	Ready        func(context.Context) map[string]string // dependency name -> "ok" or a problem
 }
@@ -91,7 +91,7 @@ func New(d Deps, cfg config.Config, log *slog.Logger) chi.Router {
 		r.Get("/healthz", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, 200, map[string]string{"status": "ok"}) })
 		r.Get("/readyz", a.ready)
 		r.With(a.limitByIP(a.ipLimit)).Get("/workerz", a.workerz)
-		r.Method(http.MethodGet, "/metrics", promhttp.Handler())
+		r.Method(http.MethodGet, "/metrics", a.Metrics)
 		r.Get("/openapi.yaml", serveStatic("application/yaml", api.Spec))
 		r.Get("/docs", serveStatic("text/html; charset=utf-8", api.DocsHTML))
 

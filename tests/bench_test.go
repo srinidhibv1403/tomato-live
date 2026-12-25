@@ -8,6 +8,7 @@ import (
 	"github.com/google/uuid"
 
 	"tomatolive/internal/domain"
+	"tomatolive/internal/riders"
 )
 
 // go test ./tests -run xxx -bench . -benchtime 3s
@@ -15,11 +16,11 @@ import (
 // One location ping: the Lua round trip that every rider makes every 5 seconds.
 func BenchmarkLocationUpdate(b *testing.B) {
 	e := newEnv(b)
-	riders, _, _ := e.actors(100, 0, 0, 2)
+	rs, _, _ := e.actors(100, 0, 0, 2)
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
-			r := riders[rand.IntN(len(riders))]
-			if err := e.app.Locations.Update(e.ctx, r.id, domain.Point{Lat: 12.97 + rand.Float64()/50, Lng: 77.59}, nil); err != nil && err != domain.ErrStaleLocation {
+			r := rs[rand.IntN(len(rs))]
+			if _, err := e.app.Locations.Update(e.ctx, r.id, riders.Ping{Point: domain.Point{Lat: 12.97 + rand.Float64()/50, Lng: 77.59}}); err != nil && err != domain.ErrStaleLocation {
 				b.Fatal(err)
 			}
 		}

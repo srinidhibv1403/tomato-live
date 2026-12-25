@@ -22,6 +22,7 @@ import (
 	"tomatolive/internal/evalhooks"
 	"tomatolive/internal/orders"
 	"tomatolive/internal/platform"
+	"tomatolive/internal/riders"
 )
 
 // ---- helpers ----
@@ -95,11 +96,15 @@ func (a *API) ready(w http.ResponseWriter, r *http.Request) {
 // operators, but must not take a healthy API out of the load balancer.
 func (a *API) workerz(w http.ResponseWriter, r *http.Request) {
 	h, err := a.WorkerHealth(r.Context())
+	if err != nil { // PostgreSQL or Redis is down, so nothing is being dispatched
+		a.fail(w, r, fmt.Errorf("%w: %w", domain.E(503, "WORKER_STATUS_UNAVAILABLE", "The worker status cannot be determined."), err))
+		return
+	}
 	status := http.StatusOK
 	if h.Workers == 0 {
 		status = http.StatusServiceUnavailable
 	}
-	a.respond(w, r, status, h, err)
+	writeJSON(w, status, h)
 }
 
 // ---- accounts ----
@@ -348,6 +353,7 @@ func (a *API) postLocation(w http.ResponseWriter, r *http.Request) {
 		Longitude  *float64  `json:"longitude"`
 		Timestamp  *flexTime `json:"timestamp"`
 		RecordedAt *flexTime `json:"recorded_at"`
+		Seq        *int64    `json:"seq"`
 	}
 	if err == nil {
 		err = decode(w, r, &in)
@@ -372,8 +378,9 @@ func (a *API) postLocation(w http.ResponseWriter, r *http.Request) {
 	if in.Timestamp != nil {
 		at = &in.Timestamp.Time
 	}
-	err = a.Locations.Update(r.Context(), id, domain.Point{Lat: *in.Lat, Lng: *in.Lng}, at)
-	a.respond(w, r, 200, map[string]any{"ok": true, "online_for_seconds": int(a.cfg.HeartbeatTTL.Seconds())}, err)
+	got, err := a.Locations.Update(r.Context(), id, riders.Ping{Point: domain.Point{Lat: *in.Lat, Lng: *in.Lng}, RecordedAt: at, Seq: in.Seq})
+	a.respond(w, r, 200, map[string]any{"ok": true, "online_for_seconds": int(a.cfg.HeartbeatTTL.Seconds()),
+		"received_at": got.ReceivedAt, "duplicate": got.Duplicate}, err)
 }
 
 func (a *API) listOffers(w http.ResponseWriter, r *http.Request) {
@@ -470,8 +477,18 @@ func (a *API) explainDispatch(w http.ResponseWriter, r *http.Request) {
 		a.fail(w, r, err)
 		return
 	}
+	attempts, err := a.Engine.Attempts(r.Context(), id)
+	if err != nil {
+		a.fail(w, r, err)
+		return
+	}
+	latency, err := a.Engine.Latency(r.Context(), id)
+	if err != nil {
+		a.fail(w, r, err)
+		return
+	}
 	tl, err := a.Analytics.Timeline(r.Context(), id, true)
-	a.respond(w, r, 200, map[string]any{"order_id": id, "decisions": v, "timeline": tl}, err)
+	a.respond(w, r, 200, map[string]any{"order_id": id, "latency": latency, "decisions": v, "attempts": attempts, "timeline": tl}, err)
 }
 
 func (a *API) redispatch(w http.ResponseWriter, r *http.Request) {
@@ -536,8 +553,18 @@ func (a *API) serveStream(w http.ResponseWriter, r *http.Request, run func(conte
 	exp, _ := r.Context().Value(tokenExpiryKey).(time.Time)
 	ctx, cancel := context.WithDeadline(r.Context(), exp)
 	defer cancel()
-	if err := run(ctx, sse(w)); err != nil && ctx.Err() == nil {
+	emit, started := sse(w), false
+	err := run(ctx, func(event, id string, data any) error {
+		started = true
+		return emit(event, id, data)
+	})
+	if err != nil && ctx.Err() == nil {
 		a.log.Info("stream ended", "request_id", requestID(ctx), "err", err)
+		if !started { // no headers sent yet: say so instead of an empty 200
+			h := w.Header()
+			h.Del("Cache-Control")
+			a.fail(w, r, fmt.Errorf("%w: %w", domain.E(503, "STREAM_UNAVAILABLE", "Live updates are not available right now. Please reconnect."), err))
+		}
 	}
 }
 

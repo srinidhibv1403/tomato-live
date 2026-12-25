@@ -11,6 +11,7 @@ import (
 
 	"tomatolive/internal/domain"
 	"tomatolive/internal/events"
+	"tomatolive/internal/platform"
 )
 
 type Offer struct {
@@ -87,6 +88,7 @@ func (s *Offers) lockOffer(ctx context.Context, tx pgx.Tx, riderID, offerID uuid
 // reserved_slots counter does not change here.
 func (s *Offers) Accept(ctx context.Context, riderID, offerID uuid.UUID) (uuid.UUID, error) {
 	var orderID uuid.UUID
+	var waited float64
 	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) (err error) {
 		var decidedAt time.Time
 		if orderID, decidedAt, err = s.lockOffer(ctx, tx, riderID, offerID); err != nil {
@@ -119,8 +121,9 @@ func (s *Offers) Accept(ctx context.Context, riderID, offerID uuid.UUID) (uuid.U
 			VALUES ($1,$2,$3,$4)`, uuid.New(), orderID, riderID, offerID); err != nil {
 			return err
 		}
-		if _, err = tx.Exec(ctx, `UPDATE dispatch_jobs SET status = 'DONE', updated_at = now()
-			WHERE order_id = $1`, orderID); err != nil {
+		if err = tx.QueryRow(ctx, `UPDATE dispatch_jobs j SET status = 'DONE', updated_at = now() FROM orders o
+			WHERE j.order_id = $1 AND o.id = j.order_id RETURNING extract(epoch FROM $2::timestamptz - o.ready_at)::float8`,
+			orderID, decidedAt).Scan(&waited); err != nil {
 			return err
 		}
 		return events.Append(ctx, tx, orderID, events.RiderAssigned, map[string]any{"rider_id": riderID})
@@ -128,6 +131,8 @@ func (s *Offers) Accept(ctx context.Context, riderID, offerID uuid.UUID) (uuid.U
 	if err != nil {
 		return uuid.Nil, err
 	}
+	platform.OffersAnswered.WithLabelValues("accepted").Inc()
+	platform.DispatchLatency.Observe(waited)
 	s.notify.Notify(ctx, events.OrderTopic(orderID))
 	return orderID, nil
 }
@@ -151,6 +156,7 @@ func (s *Offers) Reject(ctx context.Context, riderID, offerID uuid.UUID) error {
 	if err != nil {
 		return err
 	}
+	platform.OffersAnswered.WithLabelValues("rejected").Inc()
 	// If this enqueue is lost the scheduler finds the due job within a tick.
 	_ = s.queue.Enqueue(ctx, orderID)
 	return nil

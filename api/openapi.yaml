@@ -194,7 +194,10 @@ paths:
     post:
       tags: [Riders]
       summary: Report the rider's position (every ~5 s)
-      description: Doubles as the heartbeat; after 60 s of silence the rider is offline. Out-of-order or old pings get 409.
+      description: |
+        Doubles as the heartbeat; after 60 s of silence the rider is offline. Out-of-order or old pings get 409.
+        A 200 means that the position is stored. If it could not be stored the answer is 503 with `Retry-After`; sending
+        the same ping again is safe. A repeated ping gets 200 with `duplicate: true` and changes nothing.
       requestBody:
         required: true
         content:
@@ -205,9 +208,13 @@ paths:
               properties:
                 lat: { type: number, minimum: -85.05112878, maximum: 85.05112878 }
                 lng: { type: number, minimum: -180, maximum: 180 }
+                seq: { type: integer, minimum: 0, description: "Optional counter that grows with every ping. If sent, it decides which ping is newer, because a phone's clock can jump. It may restart after 60 s offline." }
                 timestamp: { description: "Device time as RFC 3339 or Unix seconds/milliseconds. Defaults to now.", oneOf: [{ type: string }, { type: number }] }
       responses:
-        "200": { description: Stored }
+        "200":
+          description: Stored
+          content: { application/json: { schema: { type: object, properties: { ok: { type: boolean }, online_for_seconds: { type: integer }, received_at: { type: string, format: date-time }, duplicate: { type: boolean } } } } }
+        "503": { $ref: "#/components/responses/Error" }
         "409": { $ref: "#/components/responses/Error" }
         "422": { $ref: "#/components/responses/Error" }
   /api/riders/{id}/offers:
@@ -278,6 +285,8 @@ paths:
                   order_id: { type: string }
                   status: { $ref: "#/components/schemas/Status" }
                   source: { type: string, enum: [llm, rules] }
+                  model: { type: string, description: "Only with source llm: provider and model, for example anthropic/<model>" }
+                  fallback_reason: { type: string, enum: [not_configured, timeout, provider_error, ungrounded_answer], description: Only with source rules }
                   tools_used: { type: array, items: { type: string } }
                   facts: { type: object }
                   delay:
@@ -347,7 +356,7 @@ paths:
       responses: { "201": { description: Created } }
   /healthz: { get: { tags: [System], summary: Process is alive, security: [], responses: { "200": { description: OK } } } }
   /readyz: { get: { tags: [System], summary: PostgreSQL and Redis are reachable, security: [], responses: { "200": { description: Ready }, "503": { description: Not ready } } } }
-  /workerz: { get: { tags: [System], summary: "Live workers, queue backlog and dead letters; 503 if no worker is running", security: [], responses: { "200": { description: A worker is running }, "503": { description: No worker } } } }
+  /workerz: { get: { tags: [System], summary: "Live workers, last processing time, pending events, backlog and dead letters; 503 if no worker is running or the stores are unreachable", security: [], responses: { "200": { description: A worker is running }, "503": { description: No worker } } } }
   /metrics: { get: { tags: [System], summary: Prometheus metrics, security: [], responses: { "200": { description: OK } } } }
 components:
   securitySchemes:
@@ -389,7 +398,7 @@ components:
       type: object
       nullable: true
       description: An estimate from distance and average speed; no live traffic data is used.
-      properties: { minutes: { type: integer }, seconds: { type: integer }, arrival_at: { type: string, format: date-time }, estimated: { type: boolean }, method: { type: string } }
+      properties: { minutes: { type: integer }, seconds: { type: integer }, arrival_at: { type: string, format: date-time }, estimated: { type: boolean }, method: { type: string }, rider_position: { type: string, enum: [live, last_known, unavailable, no_rider] } }
     TrackingEvent:
       type: object
       properties:

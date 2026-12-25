@@ -29,7 +29,9 @@ func NewQueue(rdb *redis.Client, prefix string) *Queue {
 func (q *Queue) deadStream() string { return q.stream + ":dead" }
 
 func (q *Queue) Enqueue(ctx context.Context, orderID uuid.UUID) error {
-	return q.rdb.XAdd(context.WithoutCancel(ctx), &redis.XAddArgs{Stream: q.stream, MaxLen: maxLen, Approx: true,
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	return q.rdb.XAdd(ctx, &redis.XAddArgs{Stream: q.stream, MaxLen: maxLen, Approx: true,
 		Values: []any{"order_id", orderID.String()}}).Err()
 }
 
@@ -95,6 +97,23 @@ func (q *Queue) deadLetter(ctx context.Context, m redis.XMessage, reason string)
 		return err
 	}
 	return q.ack(ctx, m.ID)
+}
+
+// Waiting is the number of messages no consumer has read yet.
+func (q *Queue) Waiting(ctx context.Context) (int64, error) {
+	groups, err := q.rdb.XInfoGroups(ctx, q.stream).Result()
+	if err != nil {
+		if strings.Contains(err.Error(), "no such key") {
+			return 0, nil
+		}
+		return 0, err
+	}
+	for _, g := range groups {
+		if g.Name == group {
+			return max(g.Lag, 0), nil
+		}
+	}
+	return 0, nil
 }
 
 // Stats reports queue depth for operators.

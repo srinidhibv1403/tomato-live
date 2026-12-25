@@ -12,10 +12,11 @@ import (
 	"tomatolive/internal/riders"
 )
 
-// facts is what PostgreSQL knows about a candidate that is allowed to be offered
-// the order (active, free slot, not already tried). Ineligible riders never get here,
-// so no score can override a capacity or safety rule.
+// facts is what PostgreSQL knows about a candidate. Riders with an Excluded
+// reason (full, inactive, already tried) are never ranked, so no score can
+// override a capacity or safety rule.
 type facts struct {
+	Excluded                string
 	Capacity, Reserved      int
 	OffersTotal, OffersDone int
 	ActiveOrders            int
@@ -68,7 +69,7 @@ func rank(cands []riders.Candidate, known map[uuid.UUID]facts, pickup, drop doma
 	out := make([]Scored, 0, len(known))
 	for _, c := range cands {
 		f, ok := known[c.RiderID]
-		if !ok {
+		if !ok || f.Excluded != "" || c.Offline {
 			continue
 		}
 		eta := c.DistanceKM/speedKMH*60 + float64(f.ActiveOrders)*minutesPerOrder

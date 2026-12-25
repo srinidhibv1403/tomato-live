@@ -58,6 +58,9 @@ func (a *API) fail(w http.ResponseWriter, r *http.Request, err error) {
 	if e.Status >= 500 {
 		a.log.Error("request failed", "request_id", requestID(r.Context()), "err", err)
 	}
+	if e.Status == http.StatusServiceUnavailable {
+		w.Header().Set("Retry-After", "2")
+	}
 	writeJSON(w, e.Status, map[string]any{"error": map[string]string{
 		"code": e.Code, "message": e.Message, "request_id": requestID(r.Context())}})
 }

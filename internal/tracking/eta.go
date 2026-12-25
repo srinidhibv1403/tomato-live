@@ -25,6 +25,10 @@ type ETA struct {
 	PrepMinutes   float64   `json:"prep_minutes_remaining"`
 	PickupMinutes float64   `json:"rider_to_restaurant_minutes"`
 	DropMinutes   float64   `json:"to_customer_minutes"`
+	// How good the rider's position behind this estimate is: live, last_known
+	// (no ping for 15 s), unavailable (offline: a typical distance is assumed
+	// instead) or no_rider.
+	RiderPosition string `json:"rider_position"`
 }
 
 const (
@@ -43,12 +47,20 @@ func RideMinutes(a, b domain.Point, speedKMH float64) float64 {
 
 // Estimate is pure: the same inputs always give the same ETA.
 // factor scales riding time by the restaurant's delivery history (1 = no data).
-func Estimate(o domain.Order, loc *riders.Location, speedKMH, factor float64, now time.Time) *ETA {
+func Estimate(o domain.Order, loc *riders.Location, speedKMH, factor float64, staleAfter time.Duration, now time.Time) *ETA {
 	if o.Status.Terminal() {
 		return nil
 	}
 	ride := func(km float64) float64 { return km * roadFactor / speedKMH * 60 * factor }
-	e := &ETA{Estimated: true, Method: method}
+	e := &ETA{Estimated: true, Method: method, RiderPosition: "live"}
+	switch {
+	case o.RiderID == nil:
+		e.RiderPosition = "no_rider"
+	case loc == nil:
+		e.RiderPosition = "unavailable"
+	case now.Sub(loc.ReceivedAt) > staleAfter:
+		e.RiderPosition = "last_known"
+	}
 	if o.Status == domain.PickedUp {
 		km := domain.DistanceKM(o.Pickup, o.Dropoff)
 		if loc != nil {
@@ -85,6 +97,7 @@ type Estimator struct {
 	db    *pgxpool.Pool
 	locs  *riders.LocationStore
 	speed float64
+	stale time.Duration
 
 	mu    sync.Mutex
 	cache map[uuid.UUID]cached
@@ -95,11 +108,13 @@ type cached struct {
 	until  time.Time
 }
 
-func NewEstimator(db *pgxpool.Pool, l *riders.LocationStore, speedKMH float64) *Estimator {
-	return &Estimator{db: db, locs: l, speed: speedKMH, cache: map[uuid.UUID]cached{}}
+func NewEstimator(db *pgxpool.Pool, l *riders.LocationStore, speedKMH float64, staleAfter time.Duration) *Estimator {
+	return &Estimator{db: db, locs: l, speed: speedKMH, stale: staleAfter, cache: map[uuid.UUID]cached{}}
 }
 
-// For returns the ETA and the rider's live location (either may be nil).
+// For returns the ETA and the rider's live location (either may be nil). If Redis
+// is down the location is reported as unavailable: the order itself is still
+// known, and that is worth showing.
 func (e *Estimator) For(ctx context.Context, o domain.Order) (*ETA, *riders.Location, error) {
 	if o.Status.Terminal() {
 		return nil, nil, nil
@@ -107,11 +122,13 @@ func (e *Estimator) For(ctx context.Context, o domain.Order) (*ETA, *riders.Loca
 	var loc *riders.Location
 	if o.RiderID != nil {
 		var err error
-		if loc, err = e.locs.Get(ctx, *o.RiderID); err != nil {
-			return nil, nil, err
+		if loc, err = e.locs.Get(ctx, *o.RiderID); ctx.Err() != nil {
+			return nil, nil, ctx.Err()
+		} else if err != nil {
+			loc = nil
 		}
 	}
-	return Estimate(o, loc, e.speed, e.history(ctx, o.RestaurantID), time.Now()), loc, nil
+	return Estimate(o, loc, e.speed, e.history(ctx, o.RestaurantID), e.stale, time.Now()), loc, nil
 }
 
 // history compares real riding times of the restaurant's last deliveries with

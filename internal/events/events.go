@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -56,7 +57,9 @@ type Notifier struct {
 }
 
 func (n Notifier) Notify(ctx context.Context, topic string) {
-	if err := n.Redis.Publish(context.WithoutCancel(ctx), n.Prefix+topic, "").Err(); err != nil {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+	defer cancel()
+	if err := n.Redis.Publish(ctx, n.Prefix+topic, "").Err(); err != nil {
 		n.Log.Warn("pubsub publish failed", "topic", topic, "err", err)
 	}
 }

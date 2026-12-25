@@ -252,7 +252,7 @@ func TestRiderLocation(t *testing.T) {
 	eventually(t, 5*time.Second, "rider to go offline", func() bool {
 		near, err := e.app.Locations.Nearby(e.ctx, domain.Point{Lat: 12.97, Lng: 77.59}, 50, 10)
 		must(t, err)
-		return len(near) == 0
+		return len(near) == 0 || near[0].Offline // still in the index, but marked
 	})
 	_, err = e.app.Locations.PruneOffline(e.ctx)
 	must(t, err)
