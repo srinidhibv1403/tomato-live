@@ -7,8 +7,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -107,7 +109,8 @@ func TestSupportLLMUsesRealToolData(t *testing.T) {
 }
 
 func TestSupportRejectsUngroundedAnswers(t *testing.T) {
-	for name, say := range map[string]string{"invented status": "Your order is DELIVERED.", "invented eta": "It arrives in 7777 minutes.", "empty": ""} {
+	for name, say := range map[string]string{"invented status": "Your order is DELIVERED.", "invented eta": "It arrives in 7777 minutes.", "empty": "",
+		"invented delivery": "Good news, it has been delivered!", "invented rider": "A rider has been assigned.", "invented traffic": "There is heavy traffic."} {
 		t.Run(name, func(t *testing.T) {
 			e := newEnv(t, withLLM(fakeLLM(func(ctx context.Context, _ string, run support.RunTool) (string, error) {
 				_, err := run(ctx, "get_order_status", nil)
@@ -135,6 +138,76 @@ func TestSupportLLMUnavailable(t *testing.T) {
 	r := e.ask(cust, e.order(rest, cust), "When will my order arrive?").want(t, 200, "")
 	if r.str("source") != "rules" || !strings.Contains(r.str("answer"), "minutes") {
 		t.Fatalf("%s", r.raw)
+	}
+}
+
+// Failures of a real HTTP provider, end to end: each must produce a correct
+// rule-based answer, and quickly.
+func TestSupportProviderFailures(t *testing.T) {
+	for name, h := range map[string]http.HandlerFunc{
+		"timeout":        func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() },
+		"server error":   func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(503) },
+		"bad key":        func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(401) },
+		"not JSON":       func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "<html>oops") },
+		"empty response": func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "{}") },
+	} {
+		for _, provider := range []string{"anthropic", "openai"} {
+			t.Run(provider+" "+name, func(t *testing.T) {
+				s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					_, _ = io.Copy(io.Discard, r.Body) // lets the server notice a disconnect
+					w.Header().Set("Content-Type", "application/json")
+					h(w, r)
+				}))
+				t.Cleanup(s.Close)
+				p, err := support.NewProvider(config.Config{LLMProvider: provider, LLMKey: "test", LLMModel: "m", LLMBaseURL: s.URL})
+				must(t, err)
+				e := newEnv(t, withLLM(p), func(c *config.Config, _ *support.Provider) { c.LLMTimeout = time.Second })
+				rest, cust := e.kitchen()
+				start := time.Now()
+				r := e.ask(cust, e.order(rest, cust), "What is my current order status?").want(t, 200, "")
+				if r.str("source") != "rules" || r.str("status") != "PLACED" || time.Since(start) > 4*time.Second {
+					t.Fatalf("after %s: %s", time.Since(start), r.raw)
+				}
+			})
+		}
+	}
+}
+
+// The model must not even be called for an order the caller may not see.
+func TestSupportAuthorisesBeforeCallingModel(t *testing.T) {
+	e := newEnv(t, withLLM(fakeLLM(func(context.Context, string, support.RunTool) (string, error) {
+		t.Error("the model was called")
+		return "", nil
+	})))
+	rest, cust := e.kitchen()
+	_, _, strangers := e.actors(0, 0, 1, 1)
+	e.ask(strangers[0], e.order(rest, cust), "Where is my order?").want(t, 404, "ORDER_NOT_FOUND")
+	e.ask(cust, uuid.NewString(), "Where is my order?").want(t, 404, "ORDER_NOT_FOUND")
+}
+
+// Talks to the real provider. Runs only when LLM_PROVIDER and LLM_API_KEY are
+// set, and costs a few API calls:
+//
+//	go test ./tests -run TestRealProvider -v
+func TestRealProvider(t *testing.T) {
+	c := config.Config{LLMProvider: os.Getenv("LLM_PROVIDER"), LLMKey: os.Getenv("LLM_API_KEY"), LLMModel: os.Getenv("LLM_MODEL"), LLMBaseURL: os.Getenv("LLM_BASE_URL")}
+	if c.LLMProvider == "" || c.LLMKey == "" {
+		t.Skip("set LLM_PROVIDER and LLM_API_KEY to test a real model")
+	}
+	p, err := support.NewProvider(c)
+	must(t, err)
+	e := newEnv(t, withLLM(p), func(c *config.Config, _ *support.Provider) { c.LLMTimeout = 30 * time.Second })
+	rest, cust := e.kitchen()
+	id := e.readyOrder(rest, cust)
+	rider := e.riderAt(1, 1)
+	e.process(id)
+	e.accept(rider, e.offers(rider)[0].OfferID).want(t, 200, "")
+	for _, q := range []string{"Where is my order?", "Why is my order late?", "When will my food arrive?", "Has a rider been assigned?", "What is my current order status?"} {
+		r := e.ask(cust, id, q).want(t, 200, "")
+		t.Logf("%s\n  [%s %v] %s", q, r.str("source"), r.body["tools_used"], r.str("answer"))
+		if r.str("source") != "llm" {
+			t.Errorf("%q fell back to rules", q)
+		}
 	}
 }
 

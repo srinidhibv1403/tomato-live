@@ -171,7 +171,7 @@ func (s *Service) askModel(ctx context.Context, o domain.Order, question string)
 	if err != nil {
 		return "", nil, err
 	}
-	if err := checkGrounded(text, evidence.String(), o.Status); err != nil {
+	if err := checkGrounded(text, evidence.String(), o); err != nil {
 		return "", nil, err
 	}
 	return strings.TrimSpace(text), used, nil
@@ -218,10 +218,26 @@ var (
 	statusRe = regexp.MustCompile(`\b(PLACED|ACCEPTED|READY|PICKED_UP|DELIVERED|CANCELLED)\b`)
 )
 
+// claims are statements of completed fact that are only true in some states.
+// Negated forms ("has not been delivered") do not match.
+var claims = []struct {
+	re *regexp.Regexp
+	ok func(domain.Order) bool
+}{
+	{regexp.MustCompile(`(?i)\b(has been|was|is|been successfully) (already )?delivered\b`), func(o domain.Order) bool { return o.Status == domain.Delivered }},
+	{regexp.MustCompile(`(?i)\b(has been|was|is) (already )?cancell?ed\b`), func(o domain.Order) bool { return o.Status == domain.Cancelled }},
+	{regexp.MustCompile(`(?i)\b(has|have) (already )?(been )?(picked up|collected)\b`), func(o domain.Order) bool {
+		return o.Status == domain.PickedUp || o.Status == domain.Delivered
+	}},
+	{regexp.MustCompile(`(?i)\b(rider|driver) (has been|is|was) (already )?assigned\b`), func(o domain.Order) bool { return o.RiderID != nil }},
+	{regexp.MustCompile(`(?i)\btraffic\b`), func(domain.Order) bool { return false }}, // nothing here measures traffic
+}
+
 // checkGrounded is a mechanical backstop behind the prompt: the model must have
-// used a tool, may only use numbers that appear in tool output, and may not
-// name a status constant other than the real one.
-func checkGrounded(text, evidence string, status domain.Status) error {
+// used a tool, may only use numbers that appear in tool output, may not name
+// a status constant other than the real one, and may not claim an untrue state.
+// A false alarm is harmless: the rule-based answer is used instead.
+func checkGrounded(text, evidence string, o domain.Order) error {
 	if strings.TrimSpace(text) == "" || evidence == "" {
 		return errors.New("answer is not based on any tool result")
 	}
@@ -235,8 +251,13 @@ func checkGrounded(text, evidence string, status domain.Status) error {
 		}
 	}
 	for _, st := range statusRe.FindAllString(text, -1) {
-		if st != string(status) {
-			return fmt.Errorf("answer names status %s but the order is %s", st, status)
+		if st != string(o.Status) {
+			return fmt.Errorf("answer names status %s but the order is %s", st, o.Status)
+		}
+	}
+	for _, c := range claims {
+		if m := c.re.FindString(text); m != "" && !c.ok(o) {
+			return fmt.Errorf("answer claims %q, which the records do not support", m)
 		}
 	}
 	return nil
