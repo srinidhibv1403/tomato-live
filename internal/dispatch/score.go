@@ -42,6 +42,7 @@ type Scored struct {
 	Batched    bool       `json:"batched"`
 	Silent     bool       `json:"silent"`
 	Components Components `json:"components"`
+	meters     float64    // unrounded distance, for sorting
 }
 
 const (
@@ -53,14 +54,17 @@ const (
 	batchDetourRatio = 1.35
 )
 
-// rank scores candidates and sorts best first. Distance dominates by design:
-// with default weights the other terms only separate riders at similar range.
+// rank orders the eligible candidates, best first.
 //
-// Riders who have missed several pings come after all responsive ones whatever
-// their score. They still count as online until the heartbeat expires, but they
-// have probably lost signal, and a wrong guess costs the order a full offer.
+// By default (strict) the geographically nearest rider wins, with the rider id
+// as a deterministic tie-break; the score is only recorded as an explanation.
+// With DISPATCH_STRATEGY=scored the lowest score wins instead.
+//
+// In both modes riders with a stale location (several missed pings) come after
+// every responsive one. Their position is out of date and they have probably
+// lost signal, so they are asked only when nobody else is left.
 func rank(cands []riders.Candidate, known map[uuid.UUID]facts, pickup, drop domain.Point,
-	w config.Weights, speedKMH float64, heartbeatTTL, silentAfter time.Duration, batching bool, now time.Time) []Scored {
+	w config.Weights, speedKMH float64, heartbeatTTL, silentAfter time.Duration, strict, batching bool, now time.Time) []Scored {
 	out := make([]Scored, 0, len(known))
 	for _, c := range cands {
 		f, ok := known[c.RiderID]
@@ -74,7 +78,7 @@ func rank(cands []riders.Candidate, known map[uuid.UUID]facts, pickup, drop doma
 		}
 		quiet := now.Sub(c.Location.ReceivedAt)
 		stale := math.Min(1, math.Max(0, quiet.Seconds()/heartbeatTTL.Seconds()))
-		s := Scored{RiderID: c.RiderID, Silent: quiet > silentAfter, DistanceKM: round(c.DistanceKM), EtaMinutes: round(eta), Components: Components{
+		s := Scored{RiderID: c.RiderID, meters: c.DistanceKM * 1000, Silent: quiet > silentAfter, DistanceKM: round(c.DistanceKM), EtaMinutes: round(eta), Components: Components{
 			Distance:   w.Distance * c.DistanceKM / distanceScaleKM,
 			ETA:        w.ETA * eta / etaScaleMin,
 			Workload:   w.Workload * float64(f.Reserved) / float64(f.Capacity),
@@ -93,7 +97,13 @@ func rank(cands []riders.Candidate, known map[uuid.UUID]facts, pickup, drop doma
 		if out[i].Silent != out[j].Silent {
 			return out[j].Silent
 		}
-		return out[i].Score < out[j].Score
+		if !strict && out[i].Score != out[j].Score {
+			return out[i].Score < out[j].Score
+		}
+		if out[i].meters != out[j].meters {
+			return out[i].meters < out[j].meters
+		}
+		return out[i].RiderID.String() < out[j].RiderID.String()
 	})
 	return out
 }

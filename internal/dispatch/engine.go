@@ -147,7 +147,7 @@ func (e *Engine) offerNext(ctx context.Context, tx pgx.Tx, orderID uuid.UUID, pi
 		return "", uuid.Nil, err
 	}
 	ranked := rank(cands, known, pickup, drop, e.cfg.Weights, e.cfg.AvgSpeedKMH, e.cfg.HeartbeatTTL,
-		e.cfg.SilentAfter, e.cfg.BatchingEnabled, time.Now())
+		e.cfg.SilentAfter, e.cfg.Strategy != "scored", e.cfg.BatchingEnabled, time.Now())
 	for i, s := range ranked {
 		// eligible() read without locks; the reservation is the real decision.
 		ok, err := riders.TryReserve(ctx, tx, s.RiderID)
@@ -165,7 +165,7 @@ func (e *Engine) offerNext(ctx context.Context, tx pgx.Tx, orderID uuid.UUID, pi
 func (e *Engine) createOffer(ctx context.Context, tx pgx.Tx, orderID uuid.UUID, radius float64, considered int, ranked []Scored) error {
 	win := ranked[0]
 	decision, err := json.Marshal(map[string]any{
-		"radius_km": radius, "online_riders_considered": considered, "eligible_riders": len(ranked),
+		"strategy": e.cfg.Strategy, "radius_km": radius, "online_riders_considered": considered, "eligible_riders": len(ranked),
 		"weights": e.cfg.Weights, "chosen": win, "runners_up": ranked[1:min(len(ranked), 4)],
 	})
 	if err != nil {

@@ -14,7 +14,11 @@ import (
 var weights = config.Weights{Distance: .8, ETA: .1, Workload: .04, Freshness: .02, Acceptance: .02, BatchBonus: .1}
 
 func pick(now time.Time, cands []riders.Candidate, known map[uuid.UUID]facts) []Scored {
-	return rank(cands, known, domain.Point{}, domain.Point{Lat: .02}, weights, 20, time.Minute, 15*time.Second, true, now)
+	return order(false, now, cands, known)
+}
+
+func order(strict bool, now time.Time, cands []riders.Candidate, known map[uuid.UUID]facts) []Scored {
+	return rank(cands, known, domain.Point{}, domain.Point{Lat: .02}, weights, 20, time.Minute, 15*time.Second, strict, true, now)
 }
 
 func cand(km float64, seen time.Time) riders.Candidate {
@@ -52,6 +56,28 @@ func TestScoring(t *testing.T) {
 	stale := cand(1, now.Add(-10*time.Second))
 	if got := pick(now, []riders.Candidate{stale, b}, map[uuid.UUID]facts{stale.RiderID: idle, b.RiderID: idle}); got[0].RiderID != b.RiderID {
 		t.Error("freshness did not break the tie")
+	}
+}
+
+// The default strategy: nothing but distance decides between responsive riders.
+func TestStrictNearest(t *testing.T) {
+	now := time.Now()
+	idle := facts{Capacity: 2}
+	busy := facts{Capacity: 2, Reserved: 1, ActiveOrders: 1, OffersTotal: 10}
+	near, far := cand(1.000, now.Add(-14*time.Second)), cand(1.001, now)
+	got := order(true, now, []riders.Candidate{far, near}, map[uuid.UUID]facts{near.RiderID: busy, far.RiderID: idle})
+	if got[0].RiderID != near.RiderID {
+		t.Fatal("a rider one metre farther away was preferred")
+	}
+	a, b := cand(1, now), cand(1, now)
+	known := map[uuid.UUID]facts{a.RiderID: idle, b.RiderID: idle}
+	if order(true, now, []riders.Candidate{a, b}, known)[0].RiderID != order(true, now, []riders.Candidate{b, a}, known)[0].RiderID {
+		t.Fatal("the tie-break depends on input order")
+	}
+	stale := cand(.1, now.Add(-20*time.Second))
+	got = order(true, now, []riders.Candidate{stale, far}, map[uuid.UUID]facts{stale.RiderID: idle, far.RiderID: idle})
+	if got[0].RiderID != far.RiderID || len(got) != 2 {
+		t.Fatal("a stale rider must be the last resort")
 	}
 }
 

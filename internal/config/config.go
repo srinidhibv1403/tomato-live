@@ -39,6 +39,7 @@ type Config struct {
 	MaxRadiusKM     float64
 	MaxAttempts     int
 	ReclaimIdle     time.Duration // un-acked stream messages older than this are taken over
+	Strategy        string        // nearest | scored
 	BatchingEnabled bool
 	Weights         Weights
 	AvgSpeedKMH     float64
@@ -90,6 +91,7 @@ func Load() (Config, error) {
 		MaxRadiusKM:     p.float("DISPATCH_MAX_RADIUS_KM", 15),
 		MaxAttempts:     p.int("DISPATCH_MAX_ATTEMPTS", 200),
 		ReclaimIdle:     p.dur("DISPATCH_RECLAIM_IDLE", 15*time.Second),
+		Strategy:        p.str("DISPATCH_STRATEGY", "nearest"),
 		BatchingEnabled: p.bool("DISPATCH_BATCHING", true),
 		Weights: Weights{
 			Distance:   p.float("SCORE_WEIGHT_DISTANCE", 0.80),
@@ -129,6 +131,9 @@ func (c Config) validate() error {
 	if c.OfferTTL <= 0 || c.HeartbeatTTL <= 0 || c.AvgSpeedKMH <= 0 || c.DispatchWorkers < 1 ||
 		c.RadiusKM <= 0 || c.MaxRadiusKM < c.RadiusKM || c.SchedulerTick <= 0 || c.DBMaxConns < 2 {
 		errs = append(errs, errors.New("durations, speed, radii, worker and connection counts must be positive"))
+	}
+	if c.Strategy != "nearest" && c.Strategy != "scored" {
+		errs = append(errs, errors.New("DISPATCH_STRATEGY must be nearest or scored"))
 	}
 	return errors.Join(errs...)
 }
