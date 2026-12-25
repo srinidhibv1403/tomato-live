@@ -7,7 +7,7 @@ x-app: &app
     REDIS_URL: redis://redis:6379/0
     # Local-only defaults; override through a .env file.
     JWT_SECRET: ${JWT_SECRET:-local-development-secret-do-not-use-in-production}
-    PAYMENT_WEBHOOK_SECRET: ${PAYMENT_WEBHOOK_SECRET:-whsec_aiopen_r2_test}
+    PAYMENT_WEBHOOK_SECRET: ${PAYMENT_WEBHOOK_SECRET:-local-webhook-secret}
     ENABLE_EVAL_HOOKS: ${ENABLE_EVAL_HOOKS:-true}
     ENABLE_MOCK_PAYMENTS: ${ENABLE_MOCK_PAYMENTS:-true}
     ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@example.com}

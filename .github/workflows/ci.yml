@@ -33,7 +33,7 @@ jobs:
       - run: docker compose -f docker-compose.yml -f docker-compose.ci.yml up --build -d --wait
       - uses: actions/setup-go@v5
         with: { go-version-file: go.mod }
-      - run: go run ./scripts/simulator.go -riders 50 -orders 60 -duration 20s
+      - run: go run ./scripts/simulator.go -secret local-webhook-secret -riders 50 -orders 60 -duration 20s
       - name: Single-container mode starts both processes and exits if one dies
         run: |
           docker build -q -t tomato .

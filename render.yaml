@@ -15,7 +15,7 @@ services:
       - { key: APP_ENV, value: production }
       - { key: PORT, value: "8080" }
       - { key: ENABLE_EVAL_HOOKS, value: "true" }
-      - { key: PAYMENT_WEBHOOK_SECRET, value: whsec_aiopen_r2_test }
+      - { key: PAYMENT_WEBHOOK_SECRET, sync: false } # set in the dashboard
       - { key: CLIENT_IP_HEADER, value: True-Client-IP }
       - { key: DB_MAX_CONNS, value: "20" }
       - { key: JWT_SECRET, generateValue: true }

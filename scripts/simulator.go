@@ -26,14 +26,16 @@ import (
 
 var (
 	base     = flag.String("url", "http://localhost:8080", "API base URL")
-	secret   = flag.String("secret", "whsec_aiopen_r2_test", "payment webhook secret")
+	secret   = flag.String("secret", os.Getenv("PAYMENT_WEBHOOK_SECRET"), "payment webhook secret (default: $PAYMENT_WEBHOOK_SECRET)")
+	prep     = flag.Duration("prep", 4*time.Second, "average kitchen time between ACCEPTED and READY")
+	report   = flag.String("report", "", "also write the results as Markdown to this file")
 	nRiders  = flag.Int("riders", 100, "riders")
 	nRests   = flag.Int("restaurants", 10, "restaurants")
 	nCust    = flag.Int("customers", 100, "customers")
 	nOrders  = flag.Int("orders", 300, "orders")
 	capacity = flag.Int("capacity", 2, "orders a rider can carry")
 	duration = flag.Duration("duration", 2*time.Minute, "period over which orders are created")
-	settle   = flag.Duration("settle", 45*time.Second, "how long to wait for stragglers afterwards")
+	settle   = flag.Duration("settle", 75*time.Second, "how long to wait for stragglers afterwards")
 	ping     = flag.Duration("ping", 5*time.Second, "location ping interval")
 	poll     = flag.Duration("poll", 500*time.Millisecond, "offer poll interval")
 	carry    = flag.Duration("carry", 8*time.Second, "simulated time from pickup to delivery")
@@ -53,10 +55,17 @@ type orderView struct {
 	ID          string          `json:"id"`
 	Status      string          `json:"status"`
 	Total       json.RawMessage `json:"total"`
+	Pickup      point           `json:"pickup"`
+	Dropoff     point           `json:"dropoff"`
 	RiderID     *string         `json:"rider_id"`
 	ReadyAt     *time.Time      `json:"ready_at"`
 	AssignedAt  *time.Time      `json:"assigned_at"`
 	DeliveredAt *time.Time      `json:"delivered_at"`
+}
+
+type point struct {
+	Lat float64 `json:"lat"`
+	Lng float64 `json:"lng"`
 }
 
 // stats is what the simulator observed as a client.
@@ -67,10 +76,29 @@ type stats struct {
 	load      map[string]int             // rider -> orders carried right now
 	overload  int
 	seen      map[string]bool // offers noticed
+	stranger  string          // token of a customer who never orders
 	ignored   map[string]bool
 	errors    map[string]int
 	pings     int
 	latencies []time.Duration
+
+	ready, calls, failedCalls         int
+	replays, replaysApplied           int // duplicate webhooks sent, and wrongly applied
+	snoops, snoopsAllowed             int // attempts to track somebody else's order
+	late, lateAccepted                int // accepts sent after expiry
+	accepted, rejected                int // answers to accepts sent in time
+	healthChecks, workerDown, maxLate int
+	maxUnacked, dispatchErrors, dead  int
+}
+
+// count records one API call for the error rate. Deliberate misuse (replays,
+// snooping, late accepts) is judged separately.
+func (s *stats) count(err error) {
+	s.Lock()
+	defer s.Unlock()
+	if s.calls++; err != nil {
+		s.failedCalls++
+	}
 }
 
 func (s *stats) fail(what string, err error) {
@@ -121,6 +149,15 @@ func call(ctx context.Context, method, path, token string, body, out any, hdr ..
 	return nil
 }
 
+// call is an ordinary request that is expected to succeed.
+func (s *stats) call(ctx context.Context, method, path, token string, body, out any, hdr ...string) error {
+	err := call(ctx, method, path, token, body, out, hdr...)
+	if ctx.Err() == nil {
+		s.count(err)
+	}
+	return err
+}
+
 func sign(body []byte) string {
 	ts := fmt.Sprint(time.Now().Unix())
 	m := hmac.New(sha256.New, []byte(*secret))
@@ -137,10 +174,13 @@ func main() {
 }
 
 func run() error {
+	if *secret == "" {
+		return fmt.Errorf("set PAYMENT_WEBHOOK_SECRET or pass -secret")
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	var actors struct{ Riders, Restaurants, Customers []actor }
-	if err := call(ctx, "POST", "/api/eval/actors", "", map[string]any{"riders": *nRiders, "restaurants": *nRests, "customers": *nCust,
+	if err := call(ctx, "POST", "/api/eval/actors", "", map[string]any{"riders": *nRiders, "restaurants": *nRests, "customers": *nCust + 1,
 		"near": map[string]float64{"lat": *lat, "lng": *lng}, "rider_capacity": *capacity}, &actors); err != nil {
 		return fmt.Errorf("create actors: %w", err)
 	}
@@ -148,7 +188,11 @@ func run() error {
 	st := &stats{created: map[string]actor{}, accepts: map[string]map[string]bool{}, load: map[string]int{},
 		seen: map[string]bool{}, ignored: map[string]bool{}, errors: map[string]int{}}
 
+	last := len(actors.Customers) - 1
+	st.stranger, actors.Customers = actors.Customers[last].Token, actors.Customers[:last]
+
 	var riders, orders sync.WaitGroup
+	riders.Go(func() { watch(ctx, st) })
 	for _, r := range actors.Riders {
 		riders.Go(func() { ride(ctx, st, r) })
 	}
@@ -163,10 +207,16 @@ func run() error {
 	// Give the last orders time to be assigned and delivered.
 	for end := time.Now().Add(*settle); time.Now().Before(end); time.Sleep(time.Second) {
 		st.Lock()
-		busy := len(st.accepts) < len(st.created)
+		busy, waiting := len(st.accepts) < len(st.created), 0
 		for _, n := range st.load {
 			busy = busy || n > 0
 		}
+		for _, ign := range st.ignored { // wait for their late accepts too
+			if ign {
+				waiting++
+			}
+		}
+		busy = busy || waiting > st.late
 		st.Unlock()
 		if !busy {
 			break
@@ -181,7 +231,7 @@ func run() error {
 func place(ctx context.Context, st *stats, rest, cust actor, key string) {
 	var o orderView
 	body := map[string]any{"restaurant_id": rest.ID, "items": []any{map[string]any{"name": "Masala Dosa", "quantity": 1 + rand.IntN(3), "price": 120}}}
-	if err := call(ctx, "POST", "/api/orders", cust.Token, body, &o, "Idempotency-Key", key); err != nil {
+	if err := st.call(ctx, "POST", "/api/orders", cust.Token, body, &o, "Idempotency-Key", key); err != nil {
 		st.fail("create order", err)
 		return
 	}
@@ -189,15 +239,93 @@ func place(ctx context.Context, st *stats, rest, cust actor, key string) {
 	st.created[o.ID] = cust
 	st.Unlock()
 	hook := fmt.Appendf(nil, `{"id":"evt-%s","type":"payment.succeeded","data":{"order_id":"%s","amount":%s}}`, key, o.ID, o.Total)
-	if err := call(ctx, "POST", "/api/payments/webhook", "", hook, nil, "X-Signature", sign(hook)); err != nil {
+	if err := st.call(ctx, "POST", "/api/payments/webhook", "", hook, nil, "X-Signature", sign(hook)); err != nil {
 		st.fail("webhook", err)
 		return
 	}
+	if rand.IntN(10) == 0 {
+		misuse(ctx, st, o.ID, hook)
+	}
 	for _, s := range []string{"ACCEPTED", "READY"} {
-		if err := call(ctx, "POST", "/api/orders/"+o.ID+"/status", rest.Token, map[string]string{"status": s}, nil); err != nil {
+		if s == "READY" { // the kitchen takes between half and one and a half times -prep
+			time.Sleep(*prep/2 + rand.N(*prep+1))
+		}
+		if err := st.call(ctx, "POST", "/api/orders/"+o.ID+"/status", rest.Token, map[string]string{"status": s}, nil); err != nil {
 			st.fail(s, err)
 			return
 		}
+	}
+	st.Lock()
+	st.ready++
+	st.Unlock()
+}
+
+// misuse replays the payment and tries to track the order as another customer.
+func misuse(ctx context.Context, st *stats, order string, hook []byte) {
+	var again struct{ Duplicate bool }
+	err := call(ctx, "POST", "/api/payments/webhook", "", hook, &again, "X-Signature", sign(hook))
+	snoop := call(ctx, "GET", "/api/orders/"+order+"/track", st.stranger, nil, nil)
+	st.Lock()
+	defer st.Unlock()
+	st.replays++
+	if err == nil && !again.Duplicate {
+		st.replaysApplied++
+	}
+	st.snoops++
+	if snoop == nil {
+		st.snoopsAllowed++
+	}
+}
+
+// watch samples the worker's public health endpoint.
+func watch(ctx context.Context, st *stats) {
+	t := time.NewTicker(3 * time.Second)
+	defer t.Stop()
+	for {
+		var h struct {
+			Workers int
+			Errors  int `json:"dispatch_errors"`
+			Overdue int `json:"jobs_overdue"`
+			Unacked int `json:"messages_unacked"`
+			Dead    int `json:"dead_letters"`
+		}
+		err := call(ctx, "GET", "/workerz", "", nil, &h)
+		if ctx.Err() != nil {
+			return
+		}
+		st.Lock()
+		st.healthChecks++
+		if err != nil || h.Workers == 0 {
+			st.workerDown++
+		} else {
+			st.maxLate, st.maxUnacked = max(st.maxLate, h.Overdue), max(st.maxUnacked, h.Unacked)
+			st.dispatchErrors, st.dead = max(st.dispatchErrors, h.Errors), max(st.dead, h.Dead)
+		}
+		st.Unlock()
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+// acceptLate answers an ignored offer after it has expired. It must fail.
+func acceptLate(ctx context.Context, st *stats, r actor, offer string) {
+	select {
+	case <-ctx.Done():
+		return
+	case <-time.After(31 * time.Second):
+	}
+	err := call(ctx, "POST", "/api/riders/"+r.ID+"/offers/"+offer+"/accept", r.Token, nil, nil)
+	if ctx.Err() != nil {
+		return
+	}
+	st.Lock()
+	defer st.Unlock()
+	st.late++
+	if err == nil {
+		st.lateAccepted++
 	}
 }
 
@@ -206,7 +334,8 @@ func ride(ctx context.Context, st *stats, r actor) {
 	path := "/api/riders/" + r.ID
 	a := rand.Float64() * 2 * math.Pi
 	d := 0.02 * math.Sqrt(rand.Float64())
-	pLat, pLng := *lat+d*math.Sin(a), *lng+d*math.Cos(a)
+	pos := point{*lat + d*math.Sin(a), *lng + d*math.Cos(a)}
+	var route route
 	// Random phase, so 100 riders do not ping in lockstep.
 	select {
 	case <-ctx.Done():
@@ -219,9 +348,8 @@ func ride(ctx context.Context, st *stats, r actor) {
 	var trips sync.WaitGroup
 	defer trips.Wait()
 	sendPing := func() {
-		pLat += (rand.Float64() - 0.5) * 0.0006 // about 30 m, a few seconds of riding
-		pLng += (rand.Float64() - 0.5) * 0.0006
-		if err := call(ctx, "POST", path+"/location", r.Token, map[string]any{"lat": pLat, "lng": pLng, "timestamp": time.Now().UnixMilli()}, nil); err != nil {
+		pos = route.advance(pos)
+		if err := st.call(ctx, "POST", path+"/location", r.Token, map[string]any{"lat": pos.Lat, "lng": pos.Lng, "timestamp": time.Now().UnixMilli()}, nil); err != nil {
 			if ctx.Err() == nil {
 				st.fail("location", err)
 			}
@@ -245,7 +373,7 @@ func ride(ctx context.Context, st *stats, r actor) {
 					OrderID string `json:"order_id"`
 				}
 			}
-			if err := call(ctx, "GET", path+"/offers", r.Token, nil, &in); err != nil {
+			if err := st.call(ctx, "GET", path+"/offers", r.Token, nil, &in); err != nil {
 				if ctx.Err() == nil {
 					st.fail("offers", err)
 				}
@@ -256,15 +384,22 @@ func ride(ctx context.Context, st *stats, r actor) {
 				if !st.seen[o.OfferID] {
 					st.seen[o.OfferID] = true
 					st.ignored[o.OfferID] = rand.Float64() < *ignore
+					if st.ignored[o.OfferID] {
+						trips.Go(func() { acceptLate(ctx, st, r, o.OfferID) })
+					}
 				}
 				skip := st.ignored[o.OfferID]
 				st.Unlock()
 				if skip {
 					continue
 				}
-				if err := call(ctx, "POST", path+"/offers/"+o.OfferID+"/accept", r.Token, nil, nil); err != nil {
+				var view orderView
+				if err := st.call(ctx, "POST", path+"/offers/"+o.OfferID+"/accept", r.Token, nil, &view); err != nil {
 					if ctx.Err() == nil {
 						st.fail("accept", err)
+						st.Lock()
+						st.rejected++
+						st.Unlock()
 					}
 					continue
 				}
@@ -273,14 +408,37 @@ func ride(ctx context.Context, st *stats, r actor) {
 					st.accepts[o.OrderID] = map[string]bool{}
 				}
 				st.accepts[o.OrderID][r.ID] = true
+				st.accepted++
 				if st.load[r.ID]++; st.load[r.ID] > *capacity {
 					st.overload++
 				}
 				st.Unlock()
+				route.add(view.Pickup, view.Dropoff)
 				trips.Go(func() { deliver(ctx, st, r, o.OrderID) })
 			}
 		}
 	}
+}
+
+// route is the rider's list of stops. Only ride's goroutine touches it.
+type route struct{ stops []point }
+
+func (r *route) add(p ...point) { r.stops = append(r.stops, p...) }
+
+// advance moves up to about 250 m towards the next stop (time runs faster than
+// in reality here), or wanders about 30 m when there is nothing to do.
+func (r *route) advance(p point) point {
+	if len(r.stops) == 0 {
+		return point{p.Lat + (rand.Float64()-0.5)*0.0006, p.Lng + (rand.Float64()-0.5)*0.0006}
+	}
+	const step = 0.00225
+	to := r.stops[0]
+	d := math.Hypot(to.Lat-p.Lat, to.Lng-p.Lng)
+	if d <= step {
+		r.stops = r.stops[1:]
+		return to
+	}
+	return point{p.Lat + (to.Lat-p.Lat)*step/d, p.Lng + (to.Lng-p.Lng)*step/d}
 }
 
 func deliver(ctx context.Context, st *stats, r actor, order string) {
@@ -301,7 +459,7 @@ func deliver(ctx context.Context, st *stats, r actor, order string) {
 			st.load[r.ID]--
 			st.Unlock()
 		}
-		if err := call(ctx, "POST", "/api/orders/"+order+"/status", r.Token, map[string]string{"status": s}, nil); err != nil {
+		if err := st.call(ctx, "POST", "/api/orders/"+order+"/status", r.Token, map[string]string{"status": s}, nil); err != nil {
 			st.fail(s, err)
 			return
 		}
@@ -321,7 +479,7 @@ func summarize(st *stats) error {
 			sem <- struct{}{}
 			defer func() { <-sem }()
 			var o orderView
-			if err := call(ctx, "GET", "/api/orders/"+id, cust.Token, nil, &o); err != nil {
+			if err := st.call(ctx, "GET", "/api/orders/"+id, cust.Token, nil, &o); err != nil {
 				st.fail("audit", err)
 				return
 			}
@@ -343,21 +501,20 @@ func summarize(st *stats) error {
 		})
 	}
 	wg.Wait()
-	duplicates, ignored := 0, 0
+	duplicates := 0
 	for _, rs := range st.accepts {
 		if len(rs) > 1 {
 			duplicates++
 		}
 	}
-	for _, v := range st.ignored {
-		if v {
-			ignored++
-		}
-	}
 	slices.Sort(st.latencies)
 	var sum time.Duration
+	over := 0
 	for _, l := range st.latencies {
 		sum += l
+		if l >= 30*time.Second {
+			over++
+		}
 	}
 	pct := func(p float64) time.Duration {
 		if len(st.latencies) == 0 {
@@ -365,36 +522,61 @@ func summarize(st *stats) error {
 		}
 		return st.latencies[int(math.Ceil(p*float64(len(st.latencies))))-1].Round(time.Millisecond)
 	}
-	avg := time.Duration(0)
-	if len(st.latencies) > 0 {
-		avg = (sum / time.Duration(len(st.latencies))).Round(time.Millisecond)
+	ratio := func(a, b int) string {
+		if b == 0 {
+			return "n/a"
+		}
+		return fmt.Sprintf("%.2f%% (%d of %d)", 100*float64(a)/float64(b), a, b)
 	}
-	fmt.Printf(`
----------------- summary ----------------
-Orders created              %d
-Orders assigned             %d
-Orders unassigned           %d
-Successful deliveries       %d
-Location pings accepted     %d
-Dispatch latency (READY to accepted, including the rider's reaction time)
-  average                   %s
-  P50                       %s
-  P95                       %s
-  max                       %s
-Offers left to expire       %d
-Duplicate assignments       %d
-Rider capacity violations   %d
-Server/client disagreement  %d
-`, len(st.created), assigned, len(st.created)-assigned, delivered, st.pings, avg, pct(.5), pct(.95), pct(1), ignored, duplicates, st.overload, mismatched)
+	rows := [][2]string{
+		{"Orders created", fmt.Sprint(len(st.created))},
+		{"Orders marked READY", fmt.Sprint(st.ready)},
+		{"Orders assigned", fmt.Sprint(assigned)},
+		{"Orders unassigned", fmt.Sprint(len(st.created) - assigned)},
+		{"Orders delivered", fmt.Sprint(delivered)},
+		{"Dispatch latency, average", fmt.Sprint((sum / time.Duration(max(len(st.latencies), 1))).Round(time.Millisecond))},
+		{"Dispatch latency, P50", fmt.Sprint(pct(.5))},
+		{"Dispatch latency, P95", fmt.Sprint(pct(.95))},
+		{"Dispatch latency, P99", fmt.Sprint(pct(.99))},
+		{"Dispatch latency, maximum", fmt.Sprint(pct(1))},
+		{"Orders that waited out an expired offer (30 s or more)", fmt.Sprint(over)},
+		{"Offers received by riders", fmt.Sprint(len(st.seen))},
+		{"Offer acceptance rate", ratio(st.accepted, len(st.seen))},
+		{"Offers left to expire on purpose", fmt.Sprint(st.late)},
+		{"Late accept attempts / wrongly accepted", fmt.Sprintf("%d / %d", st.late, st.lateAccepted)},
+		{"In-time accepts refused", fmt.Sprint(st.rejected)},
+		{"Duplicate assignments", fmt.Sprint(duplicates)},
+		{"Rider capacity violations", fmt.Sprint(st.overload)},
+		{"Payment replays / applied twice", fmt.Sprintf("%d / %d", st.replays, st.replaysApplied)},
+		{"Foreign tracking attempts / allowed", fmt.Sprintf("%d / %d", st.snoops, st.snoopsAllowed)},
+		{"Server and client disagree on the rider", fmt.Sprint(mismatched)},
+		{"Location pings stored", fmt.Sprint(st.pings)},
+		{"API error rate", ratio(st.failedCalls, st.calls)},
+		{"Worker unavailable, health samples", fmt.Sprintf("%d of %d", st.workerDown, st.healthChecks)},
+		{"Dispatch errors in the worker", fmt.Sprint(st.dispatchErrors)},
+		{"Queue backlog, most overdue jobs / unacked messages", fmt.Sprintf("%d / %d", st.maxLate, st.maxUnacked)},
+		{"Dead letters", fmt.Sprint(st.dead)},
+	}
+	md := "| Metric | Value |\n|---|---|\n"
+	fmt.Println()
+	for _, r := range rows {
+		fmt.Printf("%-55s %s\n", r[0], r[1])
+		md += "| " + r[0] + " | " + r[1] + " |\n"
+	}
+	if *report != "" {
+		if err := os.WriteFile(*report, []byte(md), 0o644); err != nil {
+			return err
+		}
+	}
 	for e, n := range st.errors {
 		fmt.Printf("error x%d: %s\n", n, e)
 	}
-	if duplicates+st.overload+mismatched > 0 {
+	if duplicates+st.overload+mismatched+st.lateAccepted+st.replaysApplied+st.snoopsAllowed > 0 {
 		return fmt.Errorf("invariant violated")
 	}
 	if len(st.created) < *nOrders {
 		return fmt.Errorf("only %d of %d orders were created", len(st.created), *nOrders)
 	}
-	fmt.Println("PASS: no duplicate assignment, no capacity violation")
+	fmt.Println("PASS: every correctness check held")
 	return nil
 }

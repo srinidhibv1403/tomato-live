@@ -216,9 +216,9 @@ func TestPaymentWebhook(t *testing.T) {
 		t.Fatalf("order not paid: %s", r.raw)
 	}
 
-	// Independent vector: printf '1700000000.{"id":"evt"}' | openssl dgst -sha256 -hmac whsec_aiopen_r2_test
+	// Independent vector: printf '1700000000.{"id":"evt"}' | openssl dgst -sha256 -hmac integration-webhook-secret
 	got := payments.Sign([]byte(webhookSecret), time.Unix(1700000000, 0), []byte(`{"id":"evt"}`))
-	if got != "t=1700000000,v1=107982c8e1735f2e596bd6fa8f0f277c78cb00e2005ef6e9088c2d5ccb119685" {
+	if got != "t=1700000000,v1=d9ee2fdca8c81a09f56d1f5d3a3db466bf492a5a4c999e63edeaa7b70e068751" {
 		t.Fatal(got)
 	}
 	other := e.order(rest, cust)
