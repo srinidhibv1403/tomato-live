@@ -311,8 +311,10 @@ func TestBatchingPrefersCompatibleRider(t *testing.T) {
 // Stress: 3 workers, 25 riders, 120 orders, and riders who accept, reject,
 // ignore, double-click and try to steal offers, while some orders get cancelled.
 func TestConcurrencyStress(t *testing.T) {
-	e := newEnv(t, offerTTL(time.Second), func(c *config.Config, _ *support.Provider) {
-		c.RiderCooldown = time.Second
+	// Offers live about as long as a rider's reaction time, so many accepts race
+	// against expiry.
+	e := newEnv(t, offerTTL(120*time.Millisecond), func(c *config.Config, _ *support.Provider) {
+		c.RiderCooldown = 500 * time.Millisecond
 		c.DBMaxConns = 40
 	})
 	riders, rests, custs := e.actors(25, 4, 20, 2)

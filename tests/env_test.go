@@ -86,7 +86,7 @@ func newEnv(t testing.TB, opts ...option) *env {
 		DBMaxConns: 12, JWTSecret: jwtSecret, JWTTTL: time.Hour, EvalHooks: true, MockPayments: true,
 		AdminEmail: "admin@example.com", AdminPassword: "admin-password",
 		WebhookSecret: webhookSecret, WebhookTolerance: 5 * time.Minute,
-		HeartbeatTTL: 60 * time.Second, OfferTTL: 30 * time.Second, RiderCooldown: 2 * time.Minute,
+		HeartbeatTTL: 60 * time.Second, SilentAfter: 15 * time.Second, OfferTTL: 30 * time.Second, RiderCooldown: 2 * time.Minute,
 		DispatchWorkers: 4, SchedulerTick: 100 * time.Millisecond, RadiusKM: 5, MaxRadiusKM: 15,
 		MaxAttempts: 200, ReclaimIdle: time.Second, BatchingEnabled: true, AvgSpeedKMH: 20,
 		Weights:    config.Weights{Distance: .8, ETA: .1, Workload: .04, Freshness: .02, Acceptance: .02, BatchBonus: .1},
@@ -133,6 +133,10 @@ func must(t testing.TB, err error) {
 	}
 }
 
+// client reuses connections; the default keeps only two per host, and the
+// stress test would run the machine out of local ports.
+var client = &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 200, IdleConnTimeout: 5 * time.Second}}
+
 type actor struct {
 	id    uuid.UUID
 	token string
@@ -172,7 +176,7 @@ func (e *env) do(method, path, token string, body any, headers ...string) resp {
 	for i := 0; i+1 < len(headers); i += 2 {
 		req.Header.Set(headers[i], headers[i+1])
 	}
-	res, err := http.DefaultClient.Do(req)
+	res, err := client.Do(req)
 	if err != nil {
 		e.t.Error(err)
 		return resp{}
