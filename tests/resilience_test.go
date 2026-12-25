@@ -135,6 +135,31 @@ func TestRedisOutageForClients(t *testing.T) {
 	e.do("GET", "/readyz", "", nil).want(t, 200, "")
 }
 
+// Small Redis plans allow few connections. However many requests overlap, one
+// process must stay within its share.
+func TestRedisConnectionLimit(t *testing.T) {
+	e := newEnv(t)
+	var wg sync.WaitGroup
+	for range 60 {
+		wg.Go(func() { e.app.Redis.BLPop(e.ctx, time.Second, e.cfg.RedisPrefix+"empty") })
+		wg.Go(func() {
+			p := e.app.Redis.Pipeline()
+			p.BLPop(e.ctx, time.Second, e.cfg.RedisPrefix+"empty")
+			_, _ = p.Exec(e.ctx)
+		})
+	}
+	time.Sleep(500 * time.Millisecond)
+	s := e.app.Redis.PoolStats()
+	n := int(s.TotalConns)
+	if s.PipelineStats != nil {
+		n += int(s.PipelineStats.TotalConns)
+	}
+	if n == 0 || n > e.cfg.RedisPoolSize {
+		t.Fatalf("%d connections open, the limit is %d", n, e.cfg.RedisPoolSize)
+	}
+	wg.Wait()
+}
+
 // A deploy during a Redis interruption must not end in a crash loop.
 func TestStartWithoutRedis(t *testing.T) {
 	var redis *cable

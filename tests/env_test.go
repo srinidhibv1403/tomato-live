@@ -87,7 +87,7 @@ func newEnv(t testing.TB, opts ...option) *env {
 		AdminEmail: "admin@example.com", AdminPassword: "admin-password",
 		WebhookSecret: webhookSecret, WebhookTolerance: 5 * time.Minute,
 		HeartbeatTTL: 60 * time.Second, SilentAfter: 15 * time.Second, OfferTTL: 30 * time.Second, RiderCooldown: 2 * time.Minute,
-		DispatchWorkers: 4, SchedulerTick: 100 * time.Millisecond, RadiusKM: 5, MaxRadiusKM: 15,
+		DispatchWorkers: 4, RedisPoolSize: 14, SchedulerTick: 100 * time.Millisecond, RadiusKM: 5, MaxRadiusKM: 15,
 		MaxAttempts: 200, ReclaimIdle: time.Second, Strategy: "nearest", BatchingEnabled: true, AvgSpeedKMH: 20,
 		Weights:    config.Weights{Distance: .8, ETA: .1, Workload: .04, Freshness: .02, Acceptance: .02, BatchBonus: .1},
 		LLMTimeout: 5 * time.Second, RatePerSecond: 10000, RateBurst: 10000,

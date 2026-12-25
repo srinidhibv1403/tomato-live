@@ -58,8 +58,7 @@ func New(ctx context.Context, cfg config.Config, log *slog.Logger) (*App, error)
 		db.Close()
 		return nil, err
 	}
-	// Every blocked XREADGROUP holds a connection, hence the extra room.
-	rdb, err := platform.OpenRedis(cfg.RedisURL, cfg.DispatchWorkers+30)
+	rdb, err := platform.OpenRedis(cfg.RedisURL, cfg.RedisPoolSize)
 	if err != nil {
 		db.Close()
 		return nil, err

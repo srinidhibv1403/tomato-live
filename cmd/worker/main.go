@@ -33,6 +33,8 @@ func run(log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	// Every consumer holds a connection while it waits for messages.
+	cfg.RedisPoolSize = cfg.DispatchWorkers + 4
 	a, err := app.New(ctx, cfg, log)
 	if err != nil {
 		return err

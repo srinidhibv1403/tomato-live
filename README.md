@@ -98,6 +98,7 @@ go run ./cmd/worker             # terminal 2 (load .env there too)
 | `RIDER_SILENT_AFTER` | `15s` | Riders quiet for longer are offered orders only if nobody else is available |
 | `DISPATCH_RADIUS_KM`, `DISPATCH_MAX_RADIUS_KM` | `5`, `15` | The search widens on every fruitless attempt |
 | `DISPATCH_WORKERS`, `DB_MAX_CONNS` | `8`, `20` | Concurrency and connection limits per process |
+| `REDIS_POOL_SIZE` | `10` | Redis connections of the API, plus one for live tracking. The worker uses `DISPATCH_WORKERS` + 4. Both together, doubled for the overlap during a deploy, must fit the Redis plan (50 on Render's free plan) |
 | `DISPATCH_STRATEGY` | `nearest` | `nearest` or `scored` |
 | `SCORE_WEIGHT_*`, `SCORE_BATCH_BONUS`, `DISPATCH_BATCHING` | see `config.go` | Used by `scored` |
 | `AVG_SPEED_KMH` | `20` | Used for ETAs |

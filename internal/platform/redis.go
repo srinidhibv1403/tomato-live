@@ -13,7 +13,12 @@ func OpenRedis(url string, poolSize int) (*redis.Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse REDIS_URL: %w", err)
 	}
-	opt.PoolSize = poolSize
+	// Never exceed poolSize: small Redis plans refuse connections above a fixed
+	// number (50 on Render's free plan), and during a deploy the old and the new
+	// instance are connected together. Pipelines would otherwise get a pool of
+	// their own, and idle connections would be kept for 30 minutes.
+	opt.PoolSize, opt.MaxActiveConns, opt.PipelinePoolSize = poolSize, poolSize, -1
+	opt.ConnMaxIdleTime = time.Minute
 	opt.DialTimeout = 5 * time.Second
 	// Obey the caller's deadline, so that an unreachable Redis cannot hold a
 	// request. The client itself retries network errors up to three times, with

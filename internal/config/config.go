@@ -34,6 +34,7 @@ type Config struct {
 	OfferTTL        time.Duration
 	RiderCooldown   time.Duration // how long an expired offer excludes the same rider from the same order
 	DispatchWorkers int
+	RedisPoolSize   int // connections per process; one more is used for live tracking
 	SchedulerTick   time.Duration
 	RadiusKM        float64
 	MaxRadiusKM     float64
@@ -86,6 +87,7 @@ func Load() (Config, error) {
 		OfferTTL:        p.dur("OFFER_TTL", 30*time.Second),
 		RiderCooldown:   p.dur("DISPATCH_RIDER_COOLDOWN", 2*time.Minute),
 		DispatchWorkers: p.int("DISPATCH_WORKERS", 8),
+		RedisPoolSize:   p.int("REDIS_POOL_SIZE", 10),
 		SchedulerTick:   p.dur("DISPATCH_SCHEDULER_TICK", 500*time.Millisecond),
 		RadiusKM:        p.float("DISPATCH_RADIUS_KM", 5),
 		MaxRadiusKM:     p.float("DISPATCH_MAX_RADIUS_KM", 15),
@@ -128,7 +130,7 @@ func (c Config) validate() error {
 	if len(c.JWTSecret) < 32 {
 		errs = append(errs, errors.New("JWT_SECRET must be at least 32 characters"))
 	}
-	if c.OfferTTL <= 0 || c.HeartbeatTTL <= 0 || c.AvgSpeedKMH <= 0 || c.DispatchWorkers < 1 ||
+	if c.OfferTTL <= 0 || c.HeartbeatTTL <= 0 || c.AvgSpeedKMH <= 0 || c.DispatchWorkers < 1 || c.RedisPoolSize < 1 ||
 		c.RadiusKM <= 0 || c.MaxRadiusKM < c.RadiusKM || c.SchedulerTick <= 0 || c.DBMaxConns < 2 {
 		errs = append(errs, errors.New("durations, speed, radii, worker and connection counts must be positive"))
 	}
