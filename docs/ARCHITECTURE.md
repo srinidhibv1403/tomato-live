@@ -48,7 +48,7 @@ Each one locks the order row first and then touches at most one rider row, so th
 | Event stored with the state change | `sideEffects`, case `Ready`, in [`service.go`](../internal/orders/service.go) |
 | Background publisher | `Worker.schedule`, every 500 ms, in [`worker.go`](../internal/dispatch/worker.go) |
 | Several publishers | `FOR UPDATE SKIP LOCKED` divides the rows |
-| Published only once it succeeds | Taking a row is a 15 s lease, not a completion. The job is finished only when an assignment, a cancellation or a final failure says so |
+| Published only once it succeeds | Taking a row is a 15 s lease, not a completion. A publisher that cannot reach Redis, or is stopped while trying, hands the row back at once. The job is finished only when an assignment, a cancellation or a final failure says so |
 | Backoff | 0.5, 1, 2, 4, then 5 s, with jitter |
 | Attempts and last error | `dispatch_jobs.publish_failures`, `last_error` |
 | Idempotent consumer | `Engine.Process` locks the order and does nothing if an offer or assignment exists |
