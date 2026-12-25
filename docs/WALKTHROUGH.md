@@ -4,12 +4,12 @@ Short answers for a 20-minute review, with the code to open for each.
 
 | Minutes | Topic | Sections |
 |---|---|---|
-| 0–3 | Architecture, monolith, PostgreSQL as the authority | 0, 14 |
+| 0–3 | Architecture, state machine, idempotency, PostgreSQL as the authority | 0, 14, 17, 18 |
 | 3–8 | Dispatch: async, GEO, nearest rider, locking, capacity, expiry | 1–5 |
-| 8–11 | Location scaling and crash recovery | 6, 7 |
+| 8–11 | Location scaling, outbox, crash and outage recovery | 6, 7, 19 |
 | 11–14 | Webhooks, SSE, ETA | 8–10 |
 | 14–16 | AI support | 11 |
-| 16–18 | How the simulator proves correctness | 16 |
+| 16–18 | How the simulator proves correctness, measured results | 16, 20 |
 | 18–20 | Bottlenecks, scaling, trade-offs | 12, 13, 15 |
 
 **Read these five files first**
@@ -26,7 +26,7 @@ Short answers for a 20-minute review, with the code to open for each.
 
 Two processes from one codebase, wired in [`app.go`](../internal/app/app.go). The **API** ([`cmd/api`](../cmd/api/main.go)) serves HTTP and SSE. The **worker** ([`cmd/worker`](../cmd/worker/main.go)) dispatches, expires offers and recovers lost work.
 
-**PostgreSQL is the authority.** Orders, offers, assignments, capacity, payments and jobs live there, because those facts must change together and survive a crash. **Redis is disposable.** It holds positions, wake-ups and notifications. If it is wiped, positions return with the next ping and jobs are re-queued from PostgreSQL. No Redis lock decides anything: a lock with a timeout can expire while its holder is paused, a row lock cannot.
+**PostgreSQL is the authority.** Orders, offers, assignments, capacity, payments and jobs live there, because those facts must change together and survive a crash. **Redis is disposable.** It holds positions, wake-ups and notifications. If it is wiped, positions return with the next ping and jobs are re-queued from PostgreSQL. [ARCHITECTURE.md](ARCHITECTURE.md) lists every important transaction and failure mode. No Redis lock decides anything: a lock with a timeout can expire while its holder is paused, a row lock cannot.
 
 ## 1. How do you prevent two riders from accepting the same order?
 
@@ -67,11 +67,13 @@ Tests: `TestOrdersCompeteForLastSlot`, `TestConcurrencyStress`.
 
 ## 4. Why is dispatch asynchronous?
 
-Finding a rider can take many 30-second offers, and an HTTP request should not wait for that or die with it. The READY request commits the status and a `dispatch_jobs` row together, then sends a wake-up through Redis Streams. If the wake-up is lost, the scheduler finds the row about three seconds later. This is the transactional outbox pattern with the job table as the outbox.
+Finding a rider can take many 30-second offers, and an HTTP request should not wait for that or die with it. The READY request commits the status and a `dispatch_jobs` row together, then sends a wake-up through Redis Streams. If the wake-up is lost, the scheduler finds the row about three seconds later. This is the transactional outbox pattern with the job table as the outbox; `Worker.schedule` is its publisher. If Redis is down it records the error, backs off and tries again.
 
 ## 5. Why Redis GEO?
 
 Every rider moves every five seconds, and the question is always "who is near this point". GEO answers that from memory in one command. It only proposes candidates: a wrong or missing position can make a choice less good but cannot break an invariant, because PostgreSQL makes the reservation.
+
+**Can you prove why a rider was chosen?** Yes. `GET /api/admin/orders/{id}/dispatch` shows every candidate of every attempt with distance, location age, capacity and the reason for the result ([`attempt.go`](../internal/dispatch/attempt.go), `TestDispatchIsExplained`).
 
 **Who gets the order?** `rank` ([`score.go`](../internal/dispatch/score.go)) picks the nearest eligible rider, with the rider id as tie-break. `Engine.eligible` has already removed full riders and those who declined or missed this order; offline riders have no heartbeat key, so `Nearby` never returns them. A rider with a stale position (silent over 15 s) is used only if nobody else is available. A weighted score exists behind `DISPATCH_STRATEGY=scored`, but is off because it can prefer a farther rider.
 
@@ -79,18 +81,18 @@ Tests: `TestStrictNearest`, `TestRiderGoesOfflineWhileOfferPending`.
 
 ## 6. How do location writes scale?
 
-A ping is one Lua script and zero PostgreSQL writes ([`locations.go`](../internal/riders/locations.go)). The script rejects out-of-order pings, stores the position with a 60-second TTL, updates the GEO index, publishes to trackers, and at most once per 30 seconds per rider appends a history sample. The worker writes samples to PostgreSQL in batches. The heartbeat is that TTL: a silent rider's key disappears and they stop being a candidate.
+A ping is one Lua script and zero PostgreSQL writes ([`locations.go`](../internal/riders/locations.go)). The script rejects out-of-order pings (by sequence number if the app sends one, else by timestamp), recognises duplicates, stores the position with a 60-second TTL, updates the GEO index, publishes to trackers, and at most once per 30 seconds per rider appends a history sample. The worker writes samples to PostgreSQL in batches. The heartbeat is that TTL: a silent rider's key disappears and they stop being a candidate.
 
 ## 7. How do you recover from a worker crash?
 
 - **Before commit:** the transaction rolls back and the message was never acknowledged. Another worker takes it over after 15 seconds (`Queue.reclaim`).
 - **After commit, before the acknowledgement:** the message is redelivered. `Process` locks the order, sees the live offer and does nothing.
 - **Redis loses everything:** jobs are still in PostgreSQL; the scheduler re-queues whatever is due.
-- **A message that always fails:** after five deliveries it goes to a dead-letter stream and the job becomes `FAILED`. An admin can redispatch it.
+- **A message that always fails:** after five deliveries and one last try it goes to a dead-letter stream and the job becomes `FAILED`. An admin can redispatch it.
 
 This is at-least-once delivery with idempotent processing, not exactly-once delivery.
 
-Tests: `TestWorkerCrashRecovery`, `TestQueueLossRecovery`, `TestPoisonMessageIsDeadLettered`, `TestDuplicateQueueMessages`, `TestCancelRacesDispatchAndAccept`.
+Tests: `TestWorkerCrashRecovery`, `TestQueueLossRecovery`, `TestPoisonMessageIsDeadLettered`, `TestDuplicateQueueMessages`, `TestCancelRacesDispatchAndAccept`, `TestConcurrentPublishers`, `TestLastTryBeforeDeadLetter`.
 
 ## 8. How do you prevent webhook replay?
 
@@ -110,7 +112,7 @@ Tests: `TestWorkerCrashRecovery`, `TestQueueLossRecovery`, `TestPoisonMessageIsD
 
 ## 11. How does AI support get real order data?
 
-The handler authorises the caller for one order. The model can then call five read-only tools, all bound to that order; whatever `order_id` the model sends is ignored, so a prompt injection cannot reach another customer's data. `checkGrounded` ([`support.go`](../internal/support/support.go)) discards an answer that used no tool, contains an unsupported number or names a wrong status code or claims something the records contradict (such as "has been delivered"), and the rule-based answer replaces it. The same happens when the provider times out, fails or returns nonsense (`TestSupportProviderFailures`). It is a backstop, not proof that every sentence is right, which is why the response also carries `facts` read directly from the database.
+The handler authorises the caller for one order. The model can then call eight read-only tools. `checkArgs` refuses any argument except that order's id, and `runTool` checks ownership again, so a prompt injection cannot reach another customer's data (`TestSupportToolArguments`). There is no SQL tool. `checkGrounded` ([`support.go`](../internal/support/support.go)) discards an answer that used no tool, contains an unsupported number or names a wrong status code or claims something the records contradict (such as "has been delivered"), and the rule-based answer replaces it. The same happens when the provider times out, fails or returns nonsense (`TestSupportProviderFailures`). It is a backstop, not proof that every sentence is right, which is why the response also carries `facts` read directly from the database.
 
 ## 12. What are the bottlenecks?
 
@@ -154,3 +156,28 @@ An accept changes an order, an offer, a rider and a job atomically. In one datab
 - **Agreement:** at the end it reads every order and compares the server's rider with the one it saw accept.
 
 Any violation makes it exit with an error. It proves the absence of violations only for the interleavings that occurred. The database constraints cover the rest, and `TestConcurrencyStress` provokes far more collisions per second.
+
+## 17. How does the order state machine work?
+
+`PLACED → ACCEPTED → READY → PICKED_UP → DELIVERED`, or `CANCELLED`. `CheckTransition` ([`order.go`](../internal/domain/order.go)) is a pure function of role, current state and wanted state. `SetStatus` locks the row, checks ownership, checks the transition and writes the timeline event in one transaction. No step can be skipped, and the kitchen cannot start an unpaid order.
+
+## 18. How do you prevent duplicate orders and duplicate payments?
+
+Both use a unique key that is written in the same transaction as the effect. For orders it is `(customer_id, Idempotency-Key)` together with a hash of the request: the same request gets the stored response, a different one gets 409. For payments it is the provider's event id, and `payments.order_id` is unique as well, so even two different events cannot pay one order twice.
+
+Tests: `TestOrderIdempotency`, `TestPaymentWebhook`.
+
+## 19. What happens if Redis goes down?
+
+Orders, payments, accepts and status changes continue. A READY order commits with its job; the publisher retries with backoff and dispatches as soon as Redis answers. In `TestReadyDuringRedisOutage` that took under half a second. Location pings get an honest 503 and the app sends the next one. `/readyz` fails so that operators notice. If Redis comes back empty, riders reappear with their next ping.
+
+Tests: `TestRedisOutageForClients`, `TestReadyDuringRedisOutage`.
+
+## 20. What throughput did you measure, and what does it not show?
+
+| Where | Load | READY to accepted, P50 / P95 |
+|---|---|---|
+| Live, free plan | 300 orders in 2 minutes, 100 riders | see [LIVE_LOAD_TEST_RESULTS.md](LIVE_LOAD_TEST_RESULTS.md) |
+| One laptop | 3,000 orders in 60 seconds, 1,000 riders | 0.28 s / 0.49 s |
+
+All orders were delivered, with no duplicate assignment and no capacity violation. The laptop run is 50 orders per second for one minute with the client on the same machine. It does not show that a deployment sustains that rate, and nothing here was run for a whole day. The live service has only been tested at 2.5 orders per second.

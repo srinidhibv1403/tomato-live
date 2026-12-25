@@ -6,6 +6,7 @@ Go, PostgreSQL, Redis. One codebase, two processes (API and worker).
 
 - **Interactive API docs:** `/docs` on any running instance
 - **Live load test:** [docs/LIVE_LOAD_TEST_RESULTS.md](docs/LIVE_LOAD_TEST_RESULTS.md)
+- **Architecture and failure behaviour:** [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - **Design walkthrough:** [docs/WALKTHROUGH.md](docs/WALKTHROUGH.md)
 
 ## The problem
@@ -90,7 +91,9 @@ go run ./cmd/worker             # terminal 2 (load .env there too)
 | `ENABLE_MOCK_PAYMENTS` | `false` | Serves the mock payment provider |
 | `ADMIN_EMAIL`, `ADMIN_PASSWORD` | none | Creates the admin account on first start |
 | `LLM_PROVIDER` | `none` | `anthropic`, `openai` (any compatible endpoint) or `none` |
-| `LLM_API_KEY`, `LLM_MODEL`, `LLM_BASE_URL` | none | `LLM_MODEL` defaults to `claude-opus-5-6` for `anthropic` |
+| `LLM_API_KEY`, `LLM_MODEL` | none | Required with a provider. Take the model id from the provider's current documentation |
+| `LLM_BASE_URL` | the provider's | For compatible endpoints |
+| `LLM_TIMEOUT` | `20s` | For the whole answer, tool calls included |
 | `OFFER_TTL`, `RIDER_HEARTBEAT_TTL` | `30s`, `60s` | Offer lifetime; silence before a rider is offline |
 | `RIDER_SILENT_AFTER` | `15s` | Riders quiet for longer are offered orders only if nobody else is available |
 | `DISPATCH_RADIUS_KM`, `DISPATCH_MAX_RADIUS_KM` | `5`, `15` | The search widens on every fruitless attempt |
@@ -197,7 +200,7 @@ sequenceDiagram
 
 No goroutine waits 30 seconds. An offer's expiry is stored as `dispatch_jobs.next_attempt_at`; every 500 ms a scheduler re-queues whatever is due. That one indexed query drives expiry, retries (1, 2, 4, then every 5 seconds) and recovery from lost messages.
 
-**Choosing a rider.** Riders who are offline, full, or have already declined or missed this order are excluded. Among the rest **the geographically nearest wins**; equal distances are decided by rider id, so the choice is deterministic. Riders silent for more than 15 seconds (about three missed pings) have a stale position, so they are considered only when no responsive rider is available. Each offer stores the distance, a score breakdown and the runners-up, which `GET /api/admin/orders/:id/dispatch` returns.
+**Choosing a rider.** Riders who are offline, full, or have already declined or missed this order are excluded. Among the rest **the geographically nearest wins**; equal distances are decided by rider id, so the choice is deterministic. Riders silent for more than 15 seconds (about three missed pings) have a stale position, so they are considered only when no responsive rider is available. Every decision is stored with all candidates and the reason each was or was not chosen; `GET /api/admin/orders/:id/dispatch` returns it.
 
 **Optional scoring.** `DISPATCH_STRATEGY=scored` ranks by a weighted score instead, lowest first. It can prefer a slightly farther rider, so it is off by default:
 
@@ -214,17 +217,27 @@ A trip is batchable if both pickups are within 500 m and serving both drop-offs 
 
 ## ETA
 
-Remaining preparation + rider to restaurant + restaurant to customer, from straight-line distance × 1.3 at an average speed, scaled by the restaurant's recent delivery times once there are at least five. Every ETA is labelled as an estimate; there is no live traffic source.
+Remaining preparation + rider to restaurant + restaurant to customer, from straight-line distance × 1.3 at an average speed, scaled by the restaurant's recent delivery times once there are at least five. Every ETA is labelled as an estimate; there is no live traffic source and no road routing. `rider_position` says how good the position behind it is: `live`, `last_known` (no ping for 15 s), `unavailable` (offline, so a typical distance is used) or `no_rider`.
 
 ## AI support
 
-`POST /api/support/ask` authorises the caller for one order, then lets the model call five read-only tools: `get_order_status`, `get_rider_location`, `get_order_timeline`, `calculate_delivery_eta` and `classify_delay_reason`.
+`POST /api/support/ask` authorises the caller for one order, then lets the model call read-only tools:
+
+| Question | Tool |
+|---|---|
+| Order | `get_order_status`, `get_order_details`, `get_order_timeline` |
+| Tracking | `get_rider_location` |
+| Payment | `get_payment_status` |
+| Restaurant | `get_restaurant_status` |
+| Delivery estimate | `calculate_delivery_eta` |
+| Lateness | `classify_delay_reason` |
 
 The model phrases facts; it does not supply them:
 
-- Tools are bound to the authorised order. An `order_id` injected through the question is ignored.
-- An answer is discarded if no tool was called, if it contains a number that no tool returned, if it names a wrong status code, or if it claims a delivery, cancellation, pickup, assignment or traffic that the records do not show. This check is mechanical and does not catch every possible misstatement in prose, so `facts` and `delay` are always returned next to the answer, straight from the database.
-- If the model is unavailable, too slow, returns something invalid or is discarded, a rule-based answer is built from the same facts. `source` says which one replied.
+- Each tool call must name exactly the authorised order, and ownership is checked again inside the tool. Any other id, extra field or unknown tool is refused. There is no SQL or general-purpose tool.
+- An answer is discarded if no tool was called, if it contains a number that no tool returned, if it names a wrong status code, or if it makes a claim about delivery, cancellation, pickup, assignment, payment, refunds or traffic that contradicts the records. This check is mechanical and does not catch every possible misstatement in prose, so `facts` and `delay` are always returned next to the answer, straight from the database.
+- If the model is unavailable, too slow, returns something invalid or is discarded, a rule-based answer is built from the same facts. `source` says which one replied: `llm` comes with `model`, `rules` with `fallback_reason` (`not_configured`, `timeout`, `provider_error` or `ungrounded_answer`).
+- One question may use at most five model rounds and twelve tool calls, with one retry per request, within `LLM_TIMEOUT`.
 
 Delay reasons come from comparing recorded timestamps with each stage's normal duration. `TRAFFIC_DELAY` exists in the contract but is never returned, because nothing here measures traffic.
 
@@ -249,15 +262,16 @@ The run against the deployed service is in [docs/LIVE_LOAD_TEST_RESULTS.md](docs
 | Simulator run | Assigned | Duplicate assignments | Capacity violations | READY to accepted, P50 / P95 |
 |---|---|---|---|---|
 | 100 riders, 300 orders in 2 min, 5% of offers ignored, another run's riders just gone silent (scored strategy) | 300 / 300 | 0 | 0 | 0.28 s / 30.5 s |
-| 300 orders in 25 s, worker killed mid-run and restarted 6 s later | 300 / 300 | 0 | 0 | 0.31 s / 5.2 s |
+| 300 orders in 25 s, worker killed mid-run and restarted 6 s later | 300 / 300 | 0 | 0 | 0.35 s / 5.5 s |
+| 1,000 riders, 3,000 orders in 60 s | 3,000 / 3,000 | 0 | 0 | 0.28 s / 0.49 s |
 
 These times include the simulated rider's reaction time (it polls every 0.5 s). The 30.5 s in the first row is the offer lifetime: those orders were first offered to a rider who never answered.
 
 | Benchmark | Per operation |
 |---|---|
-| Store one location ping (Redis) | 0.07 ms |
-| The same ping over HTTP, with JWT | 0.11 ms, about 9,500 requests/s |
-| One dispatch decision among 100 riders, committed | 2.4 ms |
+| Store one location ping (Redis) | 0.12 ms |
+| The same ping over HTTP, with JWT | 0.14 ms, about 8,000 requests/s |
+| One dispatch decision among 100 riders, committed and explained | 4.6 ms |
 
 The benchmark figures are wall time divided by operations. Location pings run in parallel, dispatch decisions one after another.
 
@@ -265,7 +279,7 @@ The benchmark figures are wall time divided by operations. Location pings run in
 
 [`render.yaml`](render.yaml) is a Render blueprint: *New → Blueprint*, choose this repository, enter `PAYMENT_WEBHOOK_SECRET` when asked, apply. It creates PostgreSQL, Redis and the service, and generates the other secrets. On the free plan the API and the worker are two processes in one container (`PROCESS=all`), because Render has no free background workers; on a paid plan run them as separate services. Free services sleep when idle, free databases expire, and free Redis is not persisted. Losing Redis is recoverable by design, but use paid plans for anything that must last.
 
-`/healthz` says the process is up, `/readyz` that PostgreSQL and Redis answer, and `/workerz` that a worker is alive, with its backlog and dead letters.
+`/healthz` says the process is up, `/readyz` that PostgreSQL and Redis answer, and `/workerz` that a worker is alive, with its last processing time, backlog and dead letters.
 
 Any host that runs containers works: start the image with `PROCESS=api` and `PROCESS=worker`, and give both the same environment.
 
