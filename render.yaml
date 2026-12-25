@@ -21,10 +21,8 @@ services:
       - { key: JWT_SECRET, generateValue: true }
       - { key: ADMIN_EMAIL, value: admin@tomato-live.example }
       - { key: ADMIN_PASSWORD, generateValue: true }
-      # Asked for when the blueprint is created. Leave blank for rule-based answers.
-      - { key: LLM_PROVIDER, sync: false }
-      - { key: LLM_API_KEY, sync: false }
-      - { key: LLM_MODEL, sync: false }
+      # Support answers are rule-based until LLM_PROVIDER, LLM_API_KEY and
+      # LLM_MODEL are added in the dashboard (Environment tab).
       - key: DATABASE_URL
         fromDatabase: { name: tomato-db, property: connectionString }
       - key: REDIS_URL
