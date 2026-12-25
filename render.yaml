@@ -22,7 +22,8 @@ services:
       - { key: ADMIN_EMAIL, value: admin@tomato-live.example }
       - { key: ADMIN_PASSWORD, generateValue: true }
       # Support answers are rule-based until LLM_PROVIDER, LLM_API_KEY and
-      # LLM_MODEL are added in the dashboard (Environment tab).
+      # LLM_MODEL are added in the dashboard (Environment tab), as
+      # variables or in a secret file named .env.
       - key: DATABASE_URL
         fromDatabase: { name: tomato-db, property: connectionString }
       - key: REDIS_URL

@@ -92,7 +92,7 @@ go run ./cmd/worker             # terminal 2 (load .env there too)
 | `ADMIN_EMAIL`, `ADMIN_PASSWORD` | none | Creates the admin account on first start |
 | `LLM_PROVIDER` | `none` | `anthropic`, `openai` (any compatible endpoint) or `none` |
 | `LLM_API_KEY`, `LLM_MODEL` | none | Required with a provider. Take the model id from the provider's current documentation |
-| `LLM_BASE_URL` | the provider's | For compatible endpoints |
+| `LLM_BASE_URL` | the provider's | For compatible endpoints. In the container, the `LLM_*` settings may also come from a secret file, `/etc/secrets/.env` |
 | `LLM_TIMEOUT` | `20s` | For the whole answer, tool calls included |
 | `OFFER_TTL`, `RIDER_HEARTBEAT_TTL` | `30s`, `60s` | Offer lifetime; silence before a rider is offline |
 | `RIDER_SILENT_AFTER` | `15s` | Riders quiet for longer are offered orders only if nobody else is available |
