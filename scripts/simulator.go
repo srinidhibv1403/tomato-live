@@ -11,12 +11,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"math"
 	"math/rand/v2"
 	"net/http"
+	"net/url"
 	"os"
 	"slices"
 	"strings"
@@ -44,7 +46,15 @@ var (
 	lng      = flag.Float64("lng", 77.5946, "centre longitude")
 )
 
-var client = &http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{MaxIdleConnsPerHost: 200, MaxConnsPerHost: 200}}
+// HTTP/1.1 only: with HTTP/2 all simulated devices would share one connection,
+// and a single network fault would hit every one of them at once.
+var client = &http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{MaxIdleConnsPerHost: 200, MaxConnsPerHost: 200, Protocols: http1()}}
+
+func http1() *http.Protocols {
+	p := new(http.Protocols)
+	p.SetHTTP1(true)
+	return p
+}
 
 type actor struct {
 	ID    string `json:"id"`
@@ -89,6 +99,7 @@ type stats struct {
 	accepted, rejected                int // answers to accepts sent in time
 	healthChecks, workerDown, maxLate int
 	maxUnacked, dispatchErrors, dead  int
+	lost                              int // requests that got no answer and were sent again
 }
 
 // count records one API call for the error rate. Deliberate misuse (replays,
@@ -149,13 +160,45 @@ func call(ctx context.Context, method, path, token string, body, out any, hdr ..
 	return nil
 }
 
-// call is an ordinary request that is expected to succeed.
+// call is an ordinary request that is expected to succeed. Like a real app it
+// tries again when the connection fails, but never when the server answered.
 func (s *stats) call(ctx context.Context, method, path, token string, body, out any, hdr ...string) error {
-	err := call(ctx, method, path, token, body, out, hdr...)
+	_, err := s.try(ctx, method, path, token, body, out, hdr...)
 	if ctx.Err() == nil {
 		s.count(err)
 	}
 	return err
+}
+
+func (s *stats) try(ctx context.Context, method, path, token string, body, out any, hdr ...string) (retried bool, err error) {
+	for n := 1; ; n++ {
+		err = call(ctx, method, path, token, body, out, hdr...)
+		var lost *url.Error
+		if n == 5 || ctx.Err() != nil || !errors.As(err, &lost) {
+			return n > 1, err
+		}
+		s.Lock()
+		s.lost++
+		s.Unlock()
+		time.Sleep(time.Duration(n) * 500 * time.Millisecond)
+	}
+}
+
+// change is call for requests that move an order along. If the connection broke
+// after the server had committed, the retry is refused; reading the order then
+// shows that the first attempt counted.
+func (s *stats) change(ctx context.Context, path, token string, body any, order string, done func(orderView) bool) (orderView, error) {
+	var o orderView
+	retried, err := s.try(ctx, "POST", path, token, body, &o)
+	if err != nil && retried {
+		if _, e := s.try(ctx, "GET", "/api/orders/"+order, token, nil, &o); e == nil && done(o) {
+			err = nil
+		}
+	}
+	if ctx.Err() == nil {
+		s.count(err)
+	}
+	return o, err
 }
 
 func sign(body []byte) string {
@@ -250,7 +293,7 @@ func place(ctx context.Context, st *stats, rest, cust actor, key string) {
 		if s == "READY" { // the kitchen takes between half and one and a half times -prep
 			time.Sleep(*prep/2 + rand.N(*prep+1))
 		}
-		if err := st.call(ctx, "POST", "/api/orders/"+o.ID+"/status", rest.Token, map[string]string{"status": s}, nil); err != nil {
+		if _, err := st.change(ctx, "/api/orders/"+o.ID+"/status", rest.Token, map[string]string{"status": s}, o.ID, reached(s)); err != nil {
 			st.fail(s, err)
 			return
 		}
@@ -258,6 +301,12 @@ func place(ctx context.Context, st *stats, rest, cust actor, key string) {
 	st.Lock()
 	st.ready++
 	st.Unlock()
+}
+
+// reached reports whether an order is in the given state or past it.
+func reached(status string) func(orderView) bool {
+	flow := []string{"PLACED", "ACCEPTED", "READY", "PICKED_UP", "DELIVERED"}
+	return func(o orderView) bool { return slices.Index(flow, o.Status) >= slices.Index(flow, status) }
 }
 
 // misuse replays the payment and tries to track the order as another customer.
@@ -393,8 +442,9 @@ func ride(ctx context.Context, st *stats, r actor) {
 				if skip {
 					continue
 				}
-				var view orderView
-				if err := st.call(ctx, "POST", path+"/offers/"+o.OfferID+"/accept", r.Token, nil, &view); err != nil {
+				mine := func(v orderView) bool { return v.RiderID != nil && *v.RiderID == r.ID }
+				view, err := st.change(ctx, path+"/offers/"+o.OfferID+"/accept", r.Token, nil, o.OrderID, mine)
+				if err != nil {
 					if ctx.Err() == nil {
 						st.fail("accept", err)
 						st.Lock()
@@ -459,7 +509,7 @@ func deliver(ctx context.Context, st *stats, r actor, order string) {
 			st.load[r.ID]--
 			st.Unlock()
 		}
-		if err := st.call(ctx, "POST", "/api/orders/"+order+"/status", r.Token, map[string]string{"status": s}, nil); err != nil {
+		if _, err := st.change(ctx, "/api/orders/"+order+"/status", r.Token, map[string]string{"status": s}, order, reached(s)); err != nil {
 			st.fail(s, err)
 			return
 		}
@@ -552,6 +602,7 @@ func summarize(st *stats) error {
 		{"Server and client disagree on the rider", fmt.Sprint(mismatched)},
 		{"Location pings stored", fmt.Sprint(st.pings)},
 		{"API error rate", ratio(st.failedCalls, st.calls)},
+		{"Connections lost, request retried", fmt.Sprint(st.lost)},
 		{"Worker unavailable, health samples", fmt.Sprintf("%d of %d", st.workerDown, st.healthChecks)},
 		{"Dispatch errors in the worker", fmt.Sprint(st.dispatchErrors)},
 		{"Queue backlog, most overdue jobs / unacked messages", fmt.Sprintf("%d / %d", st.maxLate, st.maxUnacked)},
