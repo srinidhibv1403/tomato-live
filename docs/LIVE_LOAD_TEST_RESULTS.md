@@ -6,7 +6,7 @@ Measured against the deployed service on 25 December 2026. Every number below wa
 
 | | |
 |---|---|
-| Target | https://tomato-live-onm0.onrender.com, commit `bbd70a6` (final run); earlier versions are listed below |
+| Target | https://tomato-live-onm0.onrender.com, several commits, listed below; the latest is `32dacba` |
 | Hosting | Render free plan, Singapore: one container running the API and one worker, free PostgreSQL 18, free Redis |
 | Client | One laptop over the public internet, HTTPS |
 | Load | 100 riders (capacity 2), 10 restaurants, 100 customers, 300 orders spread over 2 minutes |
@@ -14,7 +14,7 @@ Measured against the deployed service on 25 December 2026. Every number below wa
 | Kitchens | 2 to 6 s between ACCEPTED and READY |
 | Misbehaviour | About 3% of offers ignored, then accepted after expiry; about 10% of payments sent twice; about 10% of orders tracked by a stranger |
 
-## Final run (13:02 to 13:05 UTC)
+## Run of `bbd70a6` (13:02 to 13:05 UTC)
 
 | Metric | Value |
 |---|---|
@@ -65,8 +65,12 @@ Latency is measured on the server from READY to accepted, so it includes the rid
 | 12:14 | `babf67d` | 9 | 300 / 300 | 0.80 s | 3.30 s | 32.4 s | 36.7 s | 0 of 32,131 | 0 |
 | 12:52 | `bc60e0d` | 19 | 300 / 300 | 1.60 s | 30.7 s | 33.2 s | 66.6 s | 0 of 38,117 | 0 |
 | 13:02 | `bbd70a6` | 5 | 300 / 300 | 1.40 s | 3.52 s | 31.8 s | 32.3 s | 0 of 32,574 | 0 |
+| 13:30 | `d414d68` | 3% | 300 / 300 | 1.03 s | 4.10 s | 32.7 s | not kept | 0 of 35,598 | 0 |
+| 16:07 | `d414d68` | 8 | 300 / 300 | 1.49 s | 4.20 s | 31.7 s | 32.9 s | 0 of 36,967 | 0 |
+| 16:17 | `32dacba` | 11 | 300 / 300 | 0.58 s | 3.30 s | 31.3 s | 33.0 s | 0 of 38,262 | 0 |
+| 16:21 | `32dacba` | 7 | 300 / 300 | 0.50 s | 1.61 s | 30.7 s | 31.0 s | 0 of 39,037 | 0 |
 
-**Latency did not improve, and it varies between runs of the same code.** The median was 0.62 to 0.80 s before the change and 0.80 to 1.60 s after it. At 12:52 more than 5% of the orders met an ignored offer, so P95 itself is an ignored offer. Without ignored offers, P95 was 1.80 s before and 4.40 s after, from one run each. What was measured about the cause:
+**The observability change did not improve latency, and latency varies between runs of the same code.** The median was 0.62 to 0.80 s before the change and 0.80 to 1.60 s after it, until `32dacba` (see "Fewer round trips"). At 12:52 more than 5% of the orders met an ignored offer, so P95 itself is an ignored offer. Without ignored offers, P95 was 1.80 s before and 4.40 s after, from one run each. What was measured about the cause:
 
 - On a laptop, both versions have a P50 of 0.25 to 0.28 s and a P95 of 0.48 to 0.50 s at the same load.
 - Recording every decision and its reasons adds about 7% to the time spent in PostgreSQL and about 5% to the data written.
@@ -74,11 +78,13 @@ Latency is measured on the server from READY to accepted, so it includes the rid
 
 **The cause is the CPU quota of the free container.** During a later live run the API used a steady 0.13 cores, about the whole free allowance (nominally 0.1), and the worker shares it. A process over its quota is paused, so a request with many round trips is paused several times, while a single quick read usually is not. On a laptop with the same limit (0.08 cores), the version before the change and the one after it were both slow and close to each other; see below. An earlier edition of this page suspected the database, which was wrong: its statements average under 0.6 ms.
 
-## Fewer round trips (measured locally, not yet deployed)
+## Fewer round trips (`32dacba`)
 
 Dispatch, accept and status changes now send several statements per round trip, in the same transactions and with the same locks. Successful offer polls and location pings are no longer logged one by one.
 
-Same load as above (100 riders, 300 orders, 2 minutes, 3% ignored). All three versions ran at the same time, each limited to 0.08 cores for the API and worker together:
+**Live:** the median went from 1.03 and 1.49 s (two runs of `d414d68`) to 0.58 and 0.50 s (two runs of `32dacba`), and P95 from 4.10 and 4.20 s to 3.30 and 1.61 s. P99 did not change: it is the 30 seconds of an ignored offer. The API still uses about 0.12 cores, so the CPU quota is still the limit. Two runs each show the direction, not an exact percentage.
+
+**Local:** same load as above (100 riders, 300 orders, 2 minutes, 3% ignored). All three versions ran at the same time, each limited to 0.08 cores for the API and worker together:
 
 | Version | Assigned | Delivered | P50 | P95 | P99 | API errors | Violations |
 |---|---|---|---|---|---|---|---|
