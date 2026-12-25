@@ -255,7 +255,8 @@ func (e *Engine) eligible(ctx context.Context, tx pgx.Tx, orderID uuid.UUID, can
 			SELECT count(*)::int AS n, min(o.status) AS status, min(rs.lat) AS plat, min(rs.lng) AS plng,
 			       min(o.drop_lat) AS dlat, min(o.drop_lng) AS dlng
 			FROM rider_assignments a JOIN orders o ON o.id = a.order_id JOIN restaurants rs ON rs.id = o.restaurant_id
-			WHERE a.rider_id = r.id AND a.status = 'ACTIVE') act
+			WHERE a.rider_id = r.id AND a.status = 'ACTIVE'
+			  AND r.is_active AND r.reserved_slots < r.capacity) act -- not looked up for riders who are out anyway
 		WHERE r.id = ANY($1)`,
 		ids, orderID, e.cfg.RiderCooldown)
 	if err != nil {
