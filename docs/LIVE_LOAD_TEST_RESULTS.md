@@ -6,7 +6,7 @@ Measured against the deployed service on 25 December 2026. Every number below wa
 
 | | |
 |---|---|
-| Target | https://tomato-live-onm0.onrender.com, commit `babf67d` (final run); earlier versions are listed below |
+| Target | https://tomato-live-onm0.onrender.com, commit `bbd70a6` (final run); earlier versions are listed below |
 | Hosting | Render free plan, Singapore: one container running the API and one worker, free PostgreSQL 18, free Redis |
 | Client | One laptop over the public internet, HTTPS |
 | Load | 100 riders (capacity 2), 10 restaurants, 100 customers, 300 orders spread over 2 minutes |
@@ -14,7 +14,7 @@ Measured against the deployed service on 25 December 2026. Every number below wa
 | Kitchens | 2 to 6 s between ACCEPTED and READY |
 | Misbehaviour | About 3% of offers ignored, then accepted after expiry; about 10% of payments sent twice; about 10% of orders tracked by a stranger |
 
-## Final run (12:14 to 12:16 UTC)
+## Final run (13:02 to 13:05 UTC)
 
 | Metric | Value |
 |---|---|
@@ -23,29 +23,29 @@ Measured against the deployed service on 25 December 2026. Every number below wa
 | Orders assigned | 300 |
 | Orders unassigned | 0 |
 | Orders delivered | 300 |
-| Dispatch latency, average | 1.998s |
-| Dispatch latency, P50 | 800ms |
-| Dispatch latency, P95 | 3.298s |
-| Dispatch latency, P99 | 32.373s |
-| Dispatch latency, maximum | 36.697s |
-| Orders that waited out an expired offer (30 s or more) | 9 |
-| Offers received by riders | 309 |
-| Offer acceptance rate | 97.09% (300 of 309) |
-| Offers left to expire on purpose | 9 |
-| Late accept attempts / wrongly accepted | 9 / 0 |
+| Dispatch latency, average | 2.059s |
+| Dispatch latency, P50 | 1.4s |
+| Dispatch latency, P95 | 3.522s |
+| Dispatch latency, P99 | 31.8s |
+| Dispatch latency, maximum | 32.269s |
+| Orders that waited out an expired offer (30 s or more) | 5 |
+| Offers received by riders | 305 |
+| Offer acceptance rate | 98.36% (300 of 305) |
+| Offers left to expire on purpose | 5 |
+| Late accept attempts / wrongly accepted | 5 / 0 |
 | In-time accepts refused | 0 |
 | Accepts whose answer was lost with the connection | 0 |
 | Duplicate assignments | 0 |
 | Rider capacity violations | 0 |
-| Payment replays / applied twice | 30 / 0 |
-| Foreign tracking attempts / allowed | 30 / 0 |
+| Payment replays / applied twice | 23 / 0 |
+| Foreign tracking attempts / allowed | 23 / 0 |
 | Server and client disagree on the rider | 0 |
-| Location pings stored | 2800 |
-| API error rate | 0.00% (0 of 32131) |
+| Location pings stored | 2900 |
+| API error rate | 0.00% (0 of 32574) |
 | Connections lost, request retried | 0 |
-| Worker unavailable, health samples | 0 of 47 |
+| Worker unavailable, health samples | 0 of 49 |
 | Dispatch errors in the worker | 0 |
-| Queue backlog, most overdue jobs / unacked messages | 0 / 6 |
+| Queue backlog, most overdue jobs / unacked messages | 0 / 7 |
 | Dead letters | 0 |
 
 **All correctness targets were met:** no double assignment, no capacity violation, no late accept that succeeded, no payment applied twice and no unauthorised tracking.
@@ -63,14 +63,18 @@ Latency is measured on the server from READY to accepted, so it includes the rid
 | 11:56 | `a6c4b29` | 0 | 289 / 300 | 0.87 s | 2.78 s | 52.4 s | 53.0 s | 435 of 38,687, connection lost | 0, see below |
 | 12:09 | `babf67d` | 0 | 300 / 300 | 1.40 s | 4.40 s | 6.00 s | 6.84 s | 0 of 30,791 | 0 |
 | 12:14 | `babf67d` | 9 | 300 / 300 | 0.80 s | 3.30 s | 32.4 s | 36.7 s | 0 of 32,131 | 0 |
+| 12:52 | `bc60e0d` | 19 | 300 / 300 | 1.60 s | 30.7 s | 33.2 s | 66.6 s | 0 of 38,117 | 0 |
+| 13:02 | `bbd70a6` | 5 | 300 / 300 | 1.40 s | 3.52 s | 31.8 s | 32.3 s | 0 of 32,574 | 0 |
 
-**Latency did not improve, and it varies between runs of the same code.** The median was 0.62 to 0.80 s before the change and 0.80 to 1.40 s after it. Without ignored offers, P95 was 1.80 s before and 4.40 s after, from one run each. What was measured about the cause:
+**Latency did not improve, and it varies between runs of the same code.** The median was 0.62 to 0.80 s before the change and 0.80 to 1.60 s after it. At 12:52 more than 5% of the orders met an ignored offer, so P95 itself is an ignored offer. Without ignored offers, P95 was 1.80 s before and 4.40 s after, from one run each. What was measured about the cause:
 
 - On a laptop, both versions have a P50 of 0.25 to 0.28 s and a P95 of 0.48 to 0.50 s at the same load.
 - Recording every decision and its reasons adds about 7% to the time spent in PostgreSQL and about 5% to the data written.
 - In the slower live runs every write was slower, including the payment webhook, whose code did not change: a median of about 500 ms, against 17 and 89 ms in two earlier runs. Reads stayed at 1 ms.
 
 This points to the free database's shared CPU or disk rather than to the added work, but it is not proven: the two versions were not run side by side on the same host.
+
+**Found while testing: too many Redis connections.** One deploy failed and the next waited 11 minutes because the new instance could not reach Redis. Each process could open more than 38 connections, and the free plan allows 50 in total, shared by the old and the new instance during a deploy. With the same limit on a laptop, one instance held 49 connections and a second one got connection errors. Both processes are now capped: 23 connections per instance. The live latency did not change with this fix.
 
 **The run at 11:56.** The laptop lost its network, and 1,996 requests had to be retried. Eleven orders were never reported READY; all 289 that were READY were assigned. The simulator also reported two orders whose rider had not been told "accepted". For one, the server log shows that the accept was answered with 200 and the reply was lost on the way. For the other, no log line was found, so the same explanation is likely but not confirmed. The simulator now counts accepts whose reply was lost separately, and still fails if any other rider holds the order.
 
