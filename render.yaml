@@ -1,0 +1,42 @@
+# Render blueprint: New > Blueprint > pick this repository.
+#
+# Free plan: the API and the worker run as two processes in one container,
+# because Render has no free background workers. On a paid plan set PROCESS=api
+# here and add a second service with "type: worker" and PROCESS=worker.
+services:
+  - type: web
+    name: tomato-live
+    runtime: docker
+    plan: free
+    region: singapore
+    healthCheckPath: /readyz
+    envVars:
+      - { key: PROCESS, value: all }
+      - { key: APP_ENV, value: production }
+      - { key: PORT, value: "8080" }
+      - { key: ENABLE_EVAL_HOOKS, value: "true" }
+      - { key: PAYMENT_WEBHOOK_SECRET, value: whsec_aiopen_r2_test }
+      - { key: CLIENT_IP_HEADER, value: True-Client-IP }
+      - { key: DB_MAX_CONNS, value: "20" }
+      - { key: JWT_SECRET, generateValue: true }
+      - { key: ADMIN_EMAIL, value: admin@tomato-live.example }
+      - { key: ADMIN_PASSWORD, generateValue: true }
+      # Asked for when the blueprint is created. Leave blank for rule-based answers.
+      - { key: LLM_PROVIDER, sync: false }
+      - { key: LLM_API_KEY, sync: false }
+      - { key: LLM_MODEL, sync: false }
+      - key: DATABASE_URL
+        fromDatabase: { name: tomato-db, property: connectionString }
+      - key: REDIS_URL
+        fromService: { type: keyvalue, name: tomato-redis, property: connectionString }
+  - type: keyvalue
+    name: tomato-redis
+    plan: free
+    region: singapore
+    maxmemoryPolicy: noeviction
+    ipAllowList: []
+databases:
+  - name: tomato-db
+    plan: free
+    region: singapore
+    ipAllowList: []

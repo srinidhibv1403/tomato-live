@@ -1,0 +1,51 @@
+name: ci
+on:
+  push: { branches: [main] }
+  pull_request:
+permissions: { contents: read }
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env: { POSTGRES_USER: tomato, POSTGRES_PASSWORD: tomato, POSTGRES_DB: tomato_test }
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U tomato" --health-interval 2s --health-retries 20
+      redis:
+        image: redis:8-alpine
+        ports: ["6379:6379"]
+        options: --health-cmd "redis-cli ping" --health-interval 2s --health-retries 20
+    env:
+      TEST_DATABASE_URL: postgres://tomato:tomato@localhost:5432/tomato_test?sslmode=disable
+      TEST_REDIS_URL: redis://localhost:6379/1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version-file: go.mod }
+      - run: test -z "$(gofmt -l .)"
+      - run: go vet ./...
+      - run: go test -race -parallel 6 ./...
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose -f docker-compose.yml -f docker-compose.ci.yml up --build -d --wait
+      - uses: actions/setup-go@v5
+        with: { go-version-file: go.mod }
+      - run: go run ./scripts/simulator.go -riders 50 -orders 60 -duration 20s
+      - name: Single-container mode starts both processes and exits if one dies
+        run: |
+          docker build -q -t tomato .
+          docker run -d --name all --network host -e PROCESS=all -e PORT=8090 -e WORKER_PORT=9091 \
+            -e JWT_SECRET=ci-only-secret-0123456789-0123456789 -e PAYMENT_WEBHOOK_SECRET=x \
+            -e DATABASE_URL="$DB" -e REDIS_URL="$REDIS" tomato
+          for i in $(seq 20); do curl -fs localhost:8090/readyz && curl -fs localhost:9091/healthz && break; sleep 1; done
+          curl -fs localhost:8090/readyz
+          docker exec all pkill -9 worker
+          timeout 40 docker wait all
+        env:
+          DB: postgres://tomato:tomato@localhost:55432/tomato?sslmode=disable
+          REDIS: redis://localhost:56379/0
+      - if: failure()
+        run: docker compose logs --tail 200
