@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"strings"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/anthropics/anthropic-sdk-go/v2/option"
 
 	"tomatolive/internal/config"
+	"tomatolive/internal/domain"
 )
 
 // Tool is a read-only function the model may call. Every tool takes order_id.
@@ -25,11 +27,14 @@ type RunTool func(ctx context.Context, name string, input json.RawMessage) (stri
 
 // Provider runs one question through a model, looping over tool calls.
 type Provider interface {
-	Name() string
+	Name() string // "<provider>/<model>"
 	Answer(ctx context.Context, system, question string, tools []Tool, run RunTool) (string, error)
 }
 
-const maxRounds = 5
+const (
+	maxRounds  = 5
+	maxRetries = 1 // per request, for rate limits, server errors and lost connections
+)
 
 var errRounds = errors.New("model did not finish within the tool-call limit")
 
@@ -39,18 +44,14 @@ func NewProvider(c config.Config) (Provider, error) {
 	case "", "none":
 		return nil, nil
 	case "anthropic":
-		if c.LLMKey == "" {
-			return nil, errors.New("LLM_PROVIDER=anthropic needs LLM_API_KEY")
+		if c.LLMKey == "" || c.LLMModel == "" {
+			return nil, errors.New("LLM_PROVIDER=anthropic needs LLM_API_KEY and LLM_MODEL")
 		}
-		opts := []option.RequestOption{option.WithAPIKey(c.LLMKey), option.WithMaxRetries(1)}
+		opts := []option.RequestOption{option.WithAPIKey(c.LLMKey), option.WithMaxRetries(maxRetries)}
 		if c.LLMBaseURL != "" {
 			opts = append(opts, option.WithBaseURL(c.LLMBaseURL))
 		}
-		model := c.LLMModel
-		if model == "" {
-			model = "claude-opus-5-6"
-		}
-		return &claude{anthropic.NewClient(opts...), model}, nil
+		return &claude{anthropic.NewClient(opts...), c.LLMModel}, nil
 	case "openai": // any OpenAI-compatible chat-completions endpoint
 		if c.LLMKey == "" || c.LLMModel == "" {
 			return nil, errors.New("LLM_PROVIDER=openai needs LLM_API_KEY and LLM_MODEL")
@@ -69,6 +70,10 @@ var orderIDProp = map[string]any{"order_id": map[string]any{"type": "string", "d
 // runOne converts tool failures into results the model can read.
 func runOne(ctx context.Context, run RunTool, name string, in json.RawMessage) (string, bool) {
 	out, err := run(ctx, name, in)
+	if e, ok := domain.As(err); ok { // the model can correct its call
+		b, _ := json.Marshal(map[string]string{"error": e.Message})
+		return string(b), true
+	}
 	if err != nil {
 		return `{"error":"tool unavailable"}`, true
 	}
@@ -80,7 +85,7 @@ type claude struct {
 	model  string
 }
 
-func (c *claude) Name() string { return "anthropic" }
+func (c *claude) Name() string { return "anthropic/" + c.model }
 
 func (c *claude) Answer(ctx context.Context, system, question string, tools []Tool, run RunTool) (string, error) {
 	defs := make([]anthropic.ToolUnionParam, len(tools))
@@ -129,7 +134,7 @@ type openAI struct {
 	http             *http.Client
 }
 
-func (o *openAI) Name() string { return "openai" }
+func (o *openAI) Name() string { return "openai/" + o.model }
 
 type chatMessage struct {
 	Role       string     `json:"role"`
@@ -171,28 +176,43 @@ func (o *openAI) Answer(ctx context.Context, system, question string, tools []To
 	return "", errRounds
 }
 
+// call sends one request and repeats it once if that may help.
 func (o *openAI) call(ctx context.Context, body any) (chatMessage, error) {
 	b, err := json.Marshal(body)
 	if err != nil {
 		return chatMessage{}, err
 	}
+	for n := 0; ; n++ {
+		m, retry, err := o.send(ctx, b)
+		if err == nil || !retry || n == maxRetries {
+			return m, err
+		}
+		select {
+		case <-ctx.Done():
+			return m, ctx.Err()
+		case <-time.After(300*time.Millisecond<<n + rand.N(200*time.Millisecond)):
+		}
+	}
+}
+
+func (o *openAI) send(ctx context.Context, b []byte) (_ chatMessage, retry bool, err error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, o.base+"/chat/completions", bytes.NewReader(b))
 	if err != nil {
-		return chatMessage{}, err
+		return chatMessage{}, false, err
 	}
 	req.Header.Set("Authorization", "Bearer "+o.key)
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := o.http.Do(req)
 	if err != nil {
-		return chatMessage{}, err
+		return chatMessage{}, ctx.Err() == nil, err
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return chatMessage{}, err
+		return chatMessage{}, false, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return chatMessage{}, fmt.Errorf("LLM HTTP %d", resp.StatusCode)
+		return chatMessage{}, resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500, fmt.Errorf("LLM HTTP %d", resp.StatusCode)
 	}
 	var out struct {
 		Choices []struct {
@@ -200,10 +220,10 @@ func (o *openAI) call(ctx context.Context, body any) (chatMessage, error) {
 		} `json:"choices"`
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
-		return chatMessage{}, err
+		return chatMessage{}, false, err
 	}
 	if len(out.Choices) == 0 {
-		return chatMessage{}, errors.New("LLM returned no choices")
+		return chatMessage{}, false, errors.New("LLM returned no choices")
 	}
-	return out.Choices[0].Message, nil
+	return out.Choices[0].Message, false, nil
 }
