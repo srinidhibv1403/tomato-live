@@ -1,0 +1,8 @@
+.env
+/bin/
+*.exe
+*.log
+coverage.out
+.idea/
+.vscode/
+.DS_Store
