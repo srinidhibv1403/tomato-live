@@ -83,6 +83,7 @@ type stats struct {
 	sync.Mutex
 	created   map[string]actor           // order -> customer
 	accepts   map[string]map[string]bool // order -> riders told "you got it"
+	unsure    map[string]string          // order -> rider whose accept got no answer at all
 	load      map[string]int             // rider -> orders carried right now
 	overload  int
 	seen      map[string]bool // offers noticed
@@ -228,7 +229,7 @@ func run() error {
 		return fmt.Errorf("create actors: %w", err)
 	}
 	fmt.Printf("%d riders, %d restaurants, %d customers; %d orders over %s\n", *nRiders, *nRests, *nCust, *nOrders, *duration)
-	st := &stats{created: map[string]actor{}, accepts: map[string]map[string]bool{}, load: map[string]int{},
+	st := &stats{created: map[string]actor{}, accepts: map[string]map[string]bool{}, unsure: map[string]string{}, load: map[string]int{},
 		seen: map[string]bool{}, ignored: map[string]bool{}, errors: map[string]int{}}
 
 	last := len(actors.Customers) - 1
@@ -448,7 +449,12 @@ func ride(ctx context.Context, st *stats, r actor) {
 					if ctx.Err() == nil {
 						st.fail("accept", err)
 						st.Lock()
-						st.rejected++
+						var lost *url.Error
+						if errors.As(err, &lost) { // the server may have committed it
+							st.unsure[o.OrderID] = r.ID
+						} else {
+							st.rejected++
+						}
 						st.Unlock()
 					}
 					continue
@@ -545,7 +551,7 @@ func summarize(st *stats) error {
 			if o.ReadyAt != nil && o.AssignedAt != nil {
 				st.latencies = append(st.latencies, o.AssignedAt.Sub(*o.ReadyAt))
 			}
-			if !st.accepts[id][*o.RiderID] {
+			if !st.accepts[id][*o.RiderID] && st.unsure[id] != *o.RiderID {
 				mismatched++
 			}
 		})
@@ -595,6 +601,7 @@ func summarize(st *stats) error {
 		{"Offers left to expire on purpose", fmt.Sprint(st.late)},
 		{"Late accept attempts / wrongly accepted", fmt.Sprintf("%d / %d", st.late, st.lateAccepted)},
 		{"In-time accepts refused", fmt.Sprint(st.rejected)},
+		{"Accepts whose answer was lost with the connection", fmt.Sprint(len(st.unsure))},
 		{"Duplicate assignments", fmt.Sprint(duplicates)},
 		{"Rider capacity violations", fmt.Sprint(st.overload)},
 		{"Payment replays / applied twice", fmt.Sprintf("%d / %d", st.replays, st.replaysApplied)},
