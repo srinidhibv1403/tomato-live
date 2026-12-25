@@ -5,6 +5,7 @@ Backend for food-delivery dispatch and live order tracking: restaurants mark ord
 Go, PostgreSQL, Redis. One codebase, two processes (API and worker).
 
 - **Interactive API docs:** `/docs` on any running instance
+- **Live load test:** [docs/LIVE_LOAD_TEST_RESULTS.md](docs/LIVE_LOAD_TEST_RESULTS.md)
 - **Design walkthrough:** [docs/WALKTHROUGH.md](docs/WALKTHROUGH.md)
 
 ## The problem
@@ -64,7 +65,7 @@ With Docker:
 ```bash
 docker compose up --build -d
 open http://localhost:8080/docs
-go run ./scripts/simulator.go -riders 20 -orders 40 -duration 20s   # optional demo load
+PAYMENT_WEBHOOK_SECRET=local-webhook-secret go run ./scripts/simulator.go -riders 20 -orders 40 -duration 20s   # optional demo load
 ```
 
 Without Docker you need Go 1.27+, PostgreSQL 17 and Redis 7+:
@@ -91,10 +92,11 @@ go run ./cmd/worker             # terminal 2 (load .env there too)
 | `LLM_PROVIDER` | `none` | `anthropic`, `openai` (any compatible endpoint) or `none` |
 | `LLM_API_KEY`, `LLM_MODEL`, `LLM_BASE_URL` | none | `LLM_MODEL` defaults to `claude-opus-5-6` for `anthropic` |
 | `OFFER_TTL`, `RIDER_HEARTBEAT_TTL` | `30s`, `60s` | Offer lifetime; silence before a rider is offline |
-| `RIDER_SILENT_AFTER` | `15s` | Riders quiet for longer are offered orders last |
+| `RIDER_SILENT_AFTER` | `15s` | Riders quiet for longer are offered orders only if nobody else is available |
 | `DISPATCH_RADIUS_KM`, `DISPATCH_MAX_RADIUS_KM` | `5`, `15` | The search widens on every fruitless attempt |
 | `DISPATCH_WORKERS`, `DB_MAX_CONNS` | `8`, `20` | Concurrency and connection limits per process |
-| `SCORE_WEIGHT_*`, `SCORE_BATCH_BONUS`, `DISPATCH_BATCHING` | see `config.go` | Dispatch scoring |
+| `DISPATCH_STRATEGY` | `nearest` | `nearest` or `scored` |
+| `SCORE_WEIGHT_*`, `SCORE_BATCH_BONUS`, `DISPATCH_BATCHING` | see `config.go` | Used by `scored` |
 | `AVG_SPEED_KMH` | `20` | Used for ETAs |
 | `RATE_LIMIT_RPS`, `RATE_LIMIT_BURST` | `50`, `200` | Per user, or per IP when anonymous |
 | `CLIENT_IP_HEADER` | none | Set only behind a proxy that overwrites this header |
@@ -132,6 +134,7 @@ Needs `jq` and `openssl`, and a server with evaluation hooks on (Docker Compose 
 
 ```bash
 URL=http://localhost:8080
+PAYMENT_WEBHOOK_SECRET=local-webhook-secret   # the Docker Compose default
 A=$(curl -s $URL/api/eval/actors -d '{"riders":5,"restaurants":1,"customers":1,"near":{"lat":12.9716,"lng":77.5946},"rider_capacity":2}')
 REST=$(jq -r '.restaurants[0].id' <<<$A); RT=$(jq -r '.restaurants[0].token' <<<$A); CT=$(jq -r '.customers[0].token' <<<$A)
 
@@ -142,7 +145,7 @@ ORDER=$(curl -s $URL/api/orders -H "Authorization: Bearer $CT" -H 'Idempotency-K
 # 2. The provider confirms payment with a signed webhook
 BODY="{\"id\":\"evt-$ORDER\",\"type\":\"payment.succeeded\",\"data\":{\"order_id\":\"$ORDER\",\"amount\":500}}"
 TS=$(date +%s)
-SIG=$(printf '%s.%s' "$TS" "$BODY" | openssl dgst -sha256 -hmac whsec_aiopen_r2_test | sed 's/.*= //')
+SIG=$(printf '%s.%s' "$TS" "$BODY" | openssl dgst -sha256 -hmac "$PAYMENT_WEBHOOK_SECRET" | sed 's/.*= //')
 curl -s $URL/api/payments/webhook -H "X-Signature: t=$TS,v1=$SIG" -d "$BODY"
 
 # 3. The kitchen accepts, then finishes; READY triggers dispatch
@@ -194,16 +197,16 @@ sequenceDiagram
 
 No goroutine waits 30 seconds. An offer's expiry is stored as `dispatch_jobs.next_attempt_at`; every 500 ms a scheduler re-queues whatever is due. That one indexed query drives expiry, retries (1, 2, 4, then every 5 seconds) and recovery from lost messages.
 
-**Choosing a rider.** Riders who are offline, full, or have already declined or missed this order are excluded first. The rest are ranked by a weighted score, lowest first:
+**Choosing a rider.** Riders who are offline, full, or have already declined or missed this order are excluded. Among the rest **the geographically nearest wins**; equal distances are decided by rider id, so the choice is deterministic. Riders silent for more than 15 seconds (about three missed pings) have a stale position, so they are considered only when no responsive rider is available. Each offer stores the distance, a score breakdown and the runners-up, which `GET /api/admin/orders/:id/dispatch` returns.
+
+**Optional scoring.** `DISPATCH_STRATEGY=scored` ranks by a weighted score instead, lowest first. It can prefer a slightly farther rider, so it is off by default:
 
 ```
 score = 0.80 · distance/3km + 0.10 · eta/10min + 0.04 · slots used/capacity
       + 0.02 · heartbeat age/60s + 0.02 · (1 − acceptance rate) − 0.10 if batchable
 ```
 
-Distance dominates: with these weights the other terms only separate riders at similar range. A score can never override capacity, because ineligible riders are not scored at all. Riders who have been silent for more than 15 seconds (about three missed pings) are ranked after all responsive riders: they are still online until 60 seconds, but offering to a phone that lost signal costs the order 30 seconds. Each offer stores its full breakdown and the runners-up.
-
-**Batching.** A rider who is about to collect one order gets the bonus for a second if both pickups are within 500 m and serving both drop-offs adds at most 35% to the longer trip.
+A trip is batchable if both pickups are within 500 m and serving both drop-offs adds at most 35% to the longer trip.
 
 **Capacity.** `riders.reserved_slots` counts pending offers plus active assignments. Offering takes a slot, accepting carries it over, and expiry, rejection, cancellation or delivery releases it. The release happens only in the statement that moves the offer or assignment out of its live state, so it cannot run twice.
 
@@ -220,8 +223,8 @@ Remaining preparation + rider to restaurant + restaurant to customer, from strai
 The model phrases facts; it does not supply them:
 
 - Tools are bound to the authorised order. An `order_id` injected through the question is ignored.
-- An answer is discarded if no tool was called, if it contains a number that no tool returned, or if it names a wrong status code. This check is mechanical and does not catch every possible misstatement in prose, so `facts` and `delay` are always returned next to the answer, straight from the database.
-- If the model is unavailable, slow or discarded, a rule-based answer is built from the same facts. `source` says which one replied.
+- An answer is discarded if no tool was called, if it contains a number that no tool returned, if it names a wrong status code, or if it claims a delivery, cancellation, pickup, assignment or traffic that the records do not show. This check is mechanical and does not catch every possible misstatement in prose, so `facts` and `delay` are always returned next to the answer, straight from the database.
+- If the model is unavailable, too slow, returns something invalid or is discarded, a rule-based answer is built from the same facts. `source` says which one replied.
 
 Delay reasons come from comparing recorded timestamps with each stage's normal duration. `TRAFFIC_DELAY` exists in the contract but is never returned, because nothing here measures traffic.
 
@@ -232,18 +235,20 @@ export TEST_DATABASE_URL='postgres://tomato:tomato@localhost:5432/tomato?sslmode
 export TEST_REDIS_URL='redis://localhost:6379/1'
 go test -race ./...
 go test ./tests -run xxx -bench .
-go run ./scripts/simulator.go -url http://localhost:8080      # 100 riders, 300 orders, 2 minutes
+PAYMENT_WEBHOOK_SECRET=local-webhook-secret go run ./scripts/simulator.go   # 100 riders, 300 orders, 2 minutes
 ```
+
+`LLM_PROVIDER=… LLM_API_KEY=… go test ./tests -run TestRealProvider -v` checks a real model.
 
 Outside CI the integration tests are skipped if those variables are not set. Each test uses its own schema and key prefix.
 
 ### Measured results
 
-All on one development laptop (Intel i7-13620H, Windows, everything local). They show correctness under load and relative cost, not production capacity.
+The run against the deployed service is in [docs/LIVE_LOAD_TEST_RESULTS.md](docs/LIVE_LOAD_TEST_RESULTS.md). The figures below are all from one development laptop (Intel i7-13620H, Windows, everything local). They show correctness under load and relative cost, not production capacity.
 
 | Simulator run | Assigned | Duplicate assignments | Capacity violations | READY to accepted, P50 / P95 |
 |---|---|---|---|---|
-| 100 riders, 300 orders in 2 min, 5% of offers ignored, another run's riders just gone silent | 300 / 300 | 0 | 0 | 0.28 s / 30.5 s |
+| 100 riders, 300 orders in 2 min, 5% of offers ignored, another run's riders just gone silent (scored strategy) | 300 / 300 | 0 | 0 | 0.28 s / 30.5 s |
 | 300 orders in 25 s, worker killed mid-run and restarted 6 s later | 300 / 300 | 0 | 0 | 0.31 s / 5.2 s |
 
 These times include the simulated rider's reaction time (it polls every 0.5 s). The 30.5 s in the first row is the offer lifetime: those orders were first offered to a rider who never answered.
@@ -258,7 +263,9 @@ The benchmark figures are wall time divided by operations. Location pings run in
 
 ## Deployment
 
-[`render.yaml`](render.yaml) is a Render blueprint: *New → Blueprint*, choose this repository, apply. It creates PostgreSQL, Redis and the service, and generates the secrets. On the free plan the API and the worker are two processes in one container (`PROCESS=all`), because Render has no free background workers; on a paid plan run them as separate services. Free services sleep when idle, free databases expire, and free Redis is not persisted. Losing Redis is recoverable by design, but use paid plans for anything that must last.
+[`render.yaml`](render.yaml) is a Render blueprint: *New → Blueprint*, choose this repository, enter `PAYMENT_WEBHOOK_SECRET` when asked, apply. It creates PostgreSQL, Redis and the service, and generates the other secrets. On the free plan the API and the worker are two processes in one container (`PROCESS=all`), because Render has no free background workers; on a paid plan run them as separate services. Free services sleep when idle, free databases expire, and free Redis is not persisted. Losing Redis is recoverable by design, but use paid plans for anything that must last.
+
+`/healthz` says the process is up, `/readyz` that PostgreSQL and Redis answer, and `/workerz` that a worker is alive, with its backlog and dead letters.
 
 Any host that runs containers works: start the image with `PROCESS=api` and `PROCESS=worker`, and give both the same environment.
 

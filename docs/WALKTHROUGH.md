@@ -2,6 +2,16 @@
 
 Short answers for a 20-minute review, with the code to open for each.
 
+| Minutes | Topic | Sections |
+|---|---|---|
+| 0–3 | Architecture, monolith, PostgreSQL as the authority | 0, 14 |
+| 3–8 | Dispatch: async, GEO, nearest rider, locking, capacity, expiry | 1–5 |
+| 8–11 | Location scaling and crash recovery | 6, 7 |
+| 11–14 | Webhooks, SSE, ETA | 8–10 |
+| 14–16 | AI support | 11 |
+| 16–18 | How the simulator proves correctness | 16 |
+| 18–20 | Bottlenecks, scaling, trade-offs | 12, 13, 15 |
+
 **Read these five files first**
 
 1. [`internal/dispatch/engine.go`](../internal/dispatch/engine.go): the dispatch decision
@@ -11,6 +21,12 @@ Short answers for a 20-minute review, with the code to open for each.
 5. [`internal/orders/service.go`](../internal/orders/service.go): idempotent creation and the state machine
 
 **The rule behind everything:** a transaction that changes an order locks that order's row first, then touches at most one rider row. Work on one order is therefore serial, work on different orders is parallel, and since nobody holds two rider locks, those locks cannot deadlock.
+
+## 0. What is the architecture?
+
+Two processes from one codebase, wired in [`app.go`](../internal/app/app.go). The **API** ([`cmd/api`](../cmd/api/main.go)) serves HTTP and SSE. The **worker** ([`cmd/worker`](../cmd/worker/main.go)) dispatches, expires offers and recovers lost work.
+
+**PostgreSQL is the authority.** Orders, offers, assignments, capacity, payments and jobs live there, because those facts must change together and survive a crash. **Redis is disposable.** It holds positions, wake-ups and notifications. If it is wiped, positions return with the next ping and jobs are re-queued from PostgreSQL. No Redis lock decides anything: a lock with a timeout can expire while its holder is paused, a row lock cannot.
 
 ## 1. How do you prevent two riders from accepting the same order?
 
@@ -57,6 +73,10 @@ Finding a rider can take many 30-second offers, and an HTTP request should not w
 
 Every rider moves every five seconds, and the question is always "who is near this point". GEO answers that from memory in one command. It only proposes candidates: a wrong or missing position can make a choice less good but cannot break an invariant, because PostgreSQL makes the reservation.
 
+**Who gets the order?** `rank` ([`score.go`](../internal/dispatch/score.go)) picks the nearest eligible rider, with the rider id as tie-break. `Engine.eligible` has already removed full riders and those who declined or missed this order; offline riders have no heartbeat key, so `Nearby` never returns them. A rider with a stale position (silent over 15 s) is used only if nobody else is available. A weighted score exists behind `DISPATCH_STRATEGY=scored`, but is off because it can prefer a farther rider.
+
+Tests: `TestStrictNearest`, `TestRiderGoesOfflineWhileOfferPending`.
+
 ## 6. How do location writes scale?
 
 A ping is one Lua script and zero PostgreSQL writes ([`locations.go`](../internal/riders/locations.go)). The script rejects out-of-order pings, stores the position with a 60-second TTL, updates the GEO index, publishes to trackers, and at most once per 30 seconds per rider appends a history sample. The worker writes samples to PostgreSQL in batches. The heartbeat is that TTL: a silent rider's key disappears and they stop being a candidate.
@@ -70,11 +90,13 @@ A ping is one Lua script and zero PostgreSQL writes ([`locations.go`](../interna
 
 This is at-least-once delivery with idempotent processing, not exactly-once delivery.
 
-Tests: `TestWorkerCrashRecovery`, `TestQueueLossRecovery`, `TestPoisonMessageIsDeadLettered`.
+Tests: `TestWorkerCrashRecovery`, `TestQueueLossRecovery`, `TestPoisonMessageIsDeadLettered`, `TestDuplicateQueueMessages`, `TestCancelRacesDispatchAndAccept`.
 
 ## 8. How do you prevent webhook replay?
 
 [`payments.go`](../internal/payments/payments.go), in order: HMAC over `"<t>.<raw body>"` compared in constant time; a five-minute timestamp window; then a unique event id. The event id, the payment row and the order update commit together, so an event is either fully applied or free to retry. An identical redelivery gets `200` with `duplicate: true`. The same id with different content gets 409.
+
+**Why sign the raw body?** Parsing and re-encoding JSON can change its bytes, and then a valid signature fails. **Why sign the timestamp too?** Otherwise an attacker could replay an old body with a fresh time. The window limits how long a captured request is useful; the event id covers replays inside it.
 
 ## 9. How does SSE work?
 
@@ -88,7 +110,7 @@ Tests: `TestWorkerCrashRecovery`, `TestQueueLossRecovery`, `TestPoisonMessageIsD
 
 ## 11. How does AI support get real order data?
 
-The handler authorises the caller for one order. The model can then call five read-only tools, all bound to that order; whatever `order_id` the model sends is ignored, so a prompt injection cannot reach another customer's data. `checkGrounded` ([`support.go`](../internal/support/support.go)) discards an answer that used no tool, contains an unsupported number or names a wrong status code, and the rule-based answer replaces it. It is a backstop, not proof that every sentence is right, which is why the response also carries `facts` read directly from the database.
+The handler authorises the caller for one order. The model can then call five read-only tools, all bound to that order; whatever `order_id` the model sends is ignored, so a prompt injection cannot reach another customer's data. `checkGrounded` ([`support.go`](../internal/support/support.go)) discards an answer that used no tool, contains an unsupported number or names a wrong status code or claims something the records contradict (such as "has been delivered"), and the rule-based answer replaces it. The same happens when the provider times out, fails or returns nonsense (`TestSupportProviderFailures`). It is a backstop, not proof that every sentence is right, which is why the response also carries `facts` read directly from the database.
 
 ## 12. What are the bottlenecks?
 
@@ -117,5 +139,18 @@ An accept changes an order, an offer, a rider and a job atomically. In one datab
 - **One offer at a time** instead of broadcasting: fair to the nearest rider and no accept race, but an ignored offer costs 30 seconds.
 - **Reserving at offer time**: no broken promises, but a slot is held while the rider decides.
 - **A 500 ms scheduler query** instead of in-memory timers: one cheap indexed query, and no timer is lost in a crash.
-- **Distance-dominated scoring**: easy to explain and to predict, less clever than a learned model.
+- **Strictly nearest rider**: easy to explain and to predict, but it does not combine compatible trips.
 - **Straight-line ETAs**: no external dependency, less accurate than road routing.
+
+## 16. How does the simulator validate correctness?
+
+[`simulator.go`](../scripts/simulator.go) uses only the public HTTP API, so it checks what a client can observe. Its judgement does not depend on the server's own bookkeeping:
+
+- **Double assignment:** it records which riders got a `200` for each order. Two riders for one order is a failure.
+- **Capacity:** it counts each rider's accepted, undelivered orders itself and compares that with their capacity.
+- **Late accepts:** with `-ignore`, some offers are left alone and accepted after 31 seconds. Every one must be refused.
+- **Payments:** about one webhook in ten is sent twice. The second must be reported as a duplicate.
+- **Tracking:** a customer with no orders tries to open other customers' streams. Every attempt must be refused.
+- **Agreement:** at the end it reads every order and compares the server's rider with the one it saw accept.
+
+Any violation makes it exit with an error. It proves the absence of violations only for the interleavings that occurred. The database constraints cover the rest, and `TestConcurrencyStress` provokes far more collisions per second.
