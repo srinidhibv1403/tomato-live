@@ -30,6 +30,7 @@ type Config struct {
 	WebhookTolerance time.Duration
 
 	HeartbeatTTL    time.Duration
+	SilentAfter     time.Duration // riders quiet for longer are offered orders only as a last resort
 	OfferTTL        time.Duration
 	RiderCooldown   time.Duration // how long an expired offer excludes the same rider from the same order
 	DispatchWorkers int
@@ -80,6 +81,7 @@ func Load() (Config, error) {
 		WebhookTolerance: p.dur("PAYMENT_WEBHOOK_TOLERANCE", 5*time.Minute),
 
 		HeartbeatTTL:    p.dur("RIDER_HEARTBEAT_TTL", 60*time.Second),
+		SilentAfter:     p.dur("RIDER_SILENT_AFTER", 15*time.Second),
 		OfferTTL:        p.dur("OFFER_TTL", 30*time.Second),
 		RiderCooldown:   p.dur("DISPATCH_RIDER_COOLDOWN", 2*time.Minute),
 		DispatchWorkers: p.int("DISPATCH_WORKERS", 8),

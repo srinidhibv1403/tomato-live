@@ -147,7 +147,7 @@ func (e *Engine) offerNext(ctx context.Context, tx pgx.Tx, orderID uuid.UUID, pi
 		return "", uuid.Nil, err
 	}
 	ranked := rank(cands, known, pickup, drop, e.cfg.Weights, e.cfg.AvgSpeedKMH, e.cfg.HeartbeatTTL,
-		e.cfg.BatchingEnabled, time.Now())
+		e.cfg.SilentAfter, e.cfg.BatchingEnabled, time.Now())
 	for i, s := range ranked {
 		// eligible() read without locks; the reservation is the real decision.
 		ok, err := riders.TryReserve(ctx, tx, s.RiderID)

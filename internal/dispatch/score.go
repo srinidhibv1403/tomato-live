@@ -40,6 +40,7 @@ type Scored struct {
 	DistanceKM float64    `json:"distance_km"`
 	EtaMinutes float64    `json:"eta_minutes"`
 	Batched    bool       `json:"batched"`
+	Silent     bool       `json:"silent"`
 	Components Components `json:"components"`
 }
 
@@ -54,8 +55,12 @@ const (
 
 // rank scores candidates and sorts best first. Distance dominates by design:
 // with default weights the other terms only separate riders at similar range.
+//
+// Riders who have missed several pings come after all responsive ones whatever
+// their score. They still count as online until the heartbeat expires, but they
+// have probably lost signal, and a wrong guess costs the order a full offer.
 func rank(cands []riders.Candidate, known map[uuid.UUID]facts, pickup, drop domain.Point,
-	w config.Weights, speedKMH float64, heartbeatTTL time.Duration, batching bool, now time.Time) []Scored {
+	w config.Weights, speedKMH float64, heartbeatTTL, silentAfter time.Duration, batching bool, now time.Time) []Scored {
 	out := make([]Scored, 0, len(known))
 	for _, c := range cands {
 		f, ok := known[c.RiderID]
@@ -67,8 +72,9 @@ func rank(cands []riders.Candidate, known map[uuid.UUID]facts, pickup, drop doma
 		if f.OffersTotal >= minOffersForRate {
 			accept = float64(f.OffersDone) / float64(f.OffersTotal)
 		}
-		stale := math.Min(1, math.Max(0, now.Sub(c.Location.ReceivedAt).Seconds()/heartbeatTTL.Seconds()))
-		s := Scored{RiderID: c.RiderID, DistanceKM: round(c.DistanceKM), EtaMinutes: round(eta), Components: Components{
+		quiet := now.Sub(c.Location.ReceivedAt)
+		stale := math.Min(1, math.Max(0, quiet.Seconds()/heartbeatTTL.Seconds()))
+		s := Scored{RiderID: c.RiderID, Silent: quiet > silentAfter, DistanceKM: round(c.DistanceKM), EtaMinutes: round(eta), Components: Components{
 			Distance:   w.Distance * c.DistanceKM / distanceScaleKM,
 			ETA:        w.ETA * eta / etaScaleMin,
 			Workload:   w.Workload * float64(f.Reserved) / float64(f.Capacity),
@@ -83,7 +89,12 @@ func rank(cands []riders.Candidate, known map[uuid.UUID]facts, pickup, drop doma
 		s.Score = k.Distance + k.ETA + k.Workload + k.Freshness + k.Acceptance + k.Batch
 		out = append(out, s)
 	}
-	sort.SliceStable(out, func(i, j int) bool { return out[i].Score < out[j].Score })
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Silent != out[j].Silent {
+			return out[j].Silent
+		}
+		return out[i].Score < out[j].Score
+	})
 	return out
 }
 

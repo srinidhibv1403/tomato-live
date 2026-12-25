@@ -14,7 +14,7 @@ import (
 var weights = config.Weights{Distance: .8, ETA: .1, Workload: .04, Freshness: .02, Acceptance: .02, BatchBonus: .1}
 
 func pick(now time.Time, cands []riders.Candidate, known map[uuid.UUID]facts) []Scored {
-	return rank(cands, known, domain.Point{}, domain.Point{Lat: .02}, weights, 20, time.Minute, true, now)
+	return rank(cands, known, domain.Point{}, domain.Point{Lat: .02}, weights, 20, time.Minute, 15*time.Second, true, now)
 }
 
 func cand(km float64, seen time.Time) riders.Candidate {
@@ -43,7 +43,13 @@ func TestScoring(t *testing.T) {
 			t.Errorf("%s did not break the tie", name)
 		}
 	}
-	stale := cand(1, now.Add(-50*time.Second))
+	// A closer rider who stopped pinging is asked only after responsive ones.
+	quiet := cand(.1, now.Add(-20*time.Second))
+	got = pick(now, []riders.Candidate{quiet, far}, map[uuid.UUID]facts{quiet.RiderID: idle, far.RiderID: idle})
+	if got[0].RiderID != far.RiderID || len(got) != 2 || !got[1].Silent {
+		t.Errorf("silent rider: %+v", got)
+	}
+	stale := cand(1, now.Add(-10*time.Second))
 	if got := pick(now, []riders.Candidate{stale, b}, map[uuid.UUID]facts{stale.RiderID: idle, b.RiderID: idle}); got[0].RiderID != b.RiderID {
 		t.Error("freshness did not break the tie")
 	}
