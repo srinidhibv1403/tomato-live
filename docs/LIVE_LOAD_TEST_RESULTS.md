@@ -72,7 +72,23 @@ Latency is measured on the server from READY to accepted, so it includes the rid
 - Recording every decision and its reasons adds about 7% to the time spent in PostgreSQL and about 5% to the data written.
 - In the slower live runs every write was slower, including the payment webhook, whose code did not change: a median of about 500 ms, against 17 and 89 ms in two earlier runs. Reads stayed at 1 ms.
 
-This points to the free database's shared CPU or disk rather than to the added work, but it is not proven: the two versions were not run side by side on the same host.
+**The cause is the CPU quota of the free container.** During a later live run the API used a steady 0.13 cores, about the whole free allowance (nominally 0.1), and the worker shares it. A process over its quota is paused, so a request with many round trips is paused several times, while a single quick read usually is not. On a laptop with the same limit (0.08 cores), the version before the change and the one after it were both slow and close to each other; see below. An earlier edition of this page suspected the database, which was wrong: its statements average under 0.6 ms.
+
+## Fewer round trips (measured locally, not yet deployed)
+
+Dispatch, accept and status changes now send several statements per round trip, in the same transactions and with the same locks. Successful offer polls and location pings are no longer logged one by one.
+
+Same load as above (100 riders, 300 orders, 2 minutes, 3% ignored). All three versions ran at the same time, each limited to 0.08 cores for the API and worker together:
+
+| Version | Assigned | Delivered | P50 | P95 | P99 | API errors | Violations |
+|---|---|---|---|---|---|---|---|
+| `8e6f80f`, before | 300 | 299 | 1.77 s | 4.15 s | 32.7 s | 0 of 31,016 | 0 |
+| `d414d68`, after | 300 | 300 | 1.80 s | 5.93 s | 33.9 s | 13 of 34,096 | 0 |
+| Fewer round trips | 300 | 300 | 0.62 s | 3.55 s | 4.15 s | 3 of 30,969 | 0 |
+
+P99 depends on how many offers happen to be ignored, which is random, so it is not a fair comparison. The errors are `503 LOCATION_UNAVAILABLE`, sent when Redis is not reached within two seconds.
+
+With a network delay of 10 ms per round trip and no CPU limit, the median READY request went from 117 to 69 ms, a dispatch from 210 to 106 ms and an accept from 150 to 70 ms.
 
 **Found while testing: too many Redis connections.** One deploy failed and the next waited 11 minutes because the new instance could not reach Redis. Each process could open more than 38 connections, and the free plan allows 50 in total, shared by the old and the new instance during a deploy. With the same limit on a laptop, one instance held 49 connections and a second one got connection errors. Both processes are now capped: 23 connections per instance. The live latency did not change with this fix.
 
@@ -83,7 +99,7 @@ This points to the free database's shared CPU or disk rather than to the added w
 ## Bottlenecks and recommendations
 
 - **Ignored offers dominate the tail.** A shorter `OFFER_TTL` would reduce it, but 30 seconds is a requirement.
-- **Shared free CPU.** The same load on a laptop has a P50 of about 0.3 s. Part of the difference is network distance; the split was not measured.
+- **The free CPU quota is the limit.** The same load without a CPU limit has a P50 of about 0.3 s. Most of the CPU goes to riders polling for offers twice a second; the existing stream `/api/riders/{id}/offers/stream` avoids that.
 - **The free web service sleeps when idle**, so the first request after a pause is slow. Open `/readyz` a minute before a demonstration, or use a paid instance.
 - **One container runs both processes.** On a paid plan, run the worker as its own service.
 - **The free database expires on 24 January 2027.**
