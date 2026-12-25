@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 
 	"tomatolive/internal/config"
@@ -291,7 +292,7 @@ func TestPoisonMessageIsDeadLettered(t *testing.T) {
 }
 
 func TestBatchingPrefersCompatibleRider(t *testing.T) {
-	e := newEnv(t)
+	e := newEnv(t, func(c *config.Config, _ *support.Provider) { c.Strategy = "scored" })
 	rest, cust := e.kitchen()
 	e.exec(`UPDATE customers SET default_lat = $2, default_lng = $3 WHERE id = $1`, cust.id, at(-2).Lat, at(-2).Lng)
 	busy := e.riderAt(0.50, 2)
@@ -306,6 +307,90 @@ func TestBatchingPrefersCompatibleRider(t *testing.T) {
 	if e.count(`SELECT count(*) FROM rider_offers WHERE (decision->'chosen'->>'batched')::bool`) != 1 {
 		t.Fatal("batching is not recorded in the decision")
 	}
+}
+
+// The same wake-up delivered many times, to several workers, makes one offer.
+func TestDuplicateQueueMessages(t *testing.T) {
+	e := newEnv(t)
+	rest, cust := e.kitchen()
+	for range 3 {
+		e.riderAt(1, 2)
+	}
+	id := e.readyOrder(rest, cust)
+	for range 50 {
+		must(t, e.app.Queue.Enqueue(e.ctx, uuid.MustParse(id)))
+	}
+	e.startWorker()
+	e.startWorker()
+	eventually(t, 8*time.Second, "all duplicates to be acknowledged", func() bool {
+		lag, err := e.app.Redis.XInfoGroups(e.ctx, e.cfg.RedisPrefix+"stream:dispatch").Result()
+		must(t, err)
+		return len(lag) == 1 && lag[0].Lag == 0 && lag[0].Pending == 0
+	})
+	if n := e.count(`SELECT count(*) FROM rider_offers`); n != 1 {
+		t.Fatalf("%d offers from duplicated messages", n)
+	}
+	e.checkInvariants()
+}
+
+// Cancelling races with dispatching and with accepting. Whoever wins, a
+// cancelled order keeps no offer, no rider and no reserved slot.
+func TestCancelRacesDispatchAndAccept(t *testing.T) {
+	e := newEnv(t)
+	rest, cust := e.kitchen()
+	rider := e.riderAt(1, 20)
+	var wg sync.WaitGroup
+	for range 15 {
+		wg.Go(func() {
+			id := e.readyOrder(rest, cust)
+			var race sync.WaitGroup
+			race.Go(func() { e.process(id) })
+			race.Go(func() { e.process(id) })
+			race.Go(func() {
+				for _, o := range e.offers(rider) {
+					if o.OrderID == id {
+						e.accept(rider, o.OfferID)
+					}
+				}
+			})
+			race.Go(func() { e.status(rest, id, "CANCELLED").want(t, 200, "") })
+			race.Wait()
+		})
+	}
+	wg.Wait()
+	if n := e.count(`SELECT (SELECT count(*) FROM rider_offers WHERE status = 'PENDING') +
+		(SELECT count(*) FROM rider_assignments WHERE status = 'ACTIVE') + (SELECT sum(reserved_slots) FROM riders)`); n != 0 {
+		t.Fatalf("%d offers, assignments or slots survived cancellation", n)
+	}
+	e.checkInvariants()
+}
+
+// A rider who disappears while holding an offer loses it at expiry; the order
+// moves on and the slot comes back.
+func TestRiderGoesOfflineWhileOfferPending(t *testing.T) {
+	e := newEnv(t, offerTTL(time.Second))
+	rest, cust := e.kitchen()
+	gone, next := e.riderAt(0.5, 1), e.riderAt(1.5, 1)
+	e.startWorker()
+	e.readyOrder(rest, cust)
+	eventually(t, 3*time.Second, "first offer", func() bool { return len(e.offers(gone)) == 1 })
+	must(t, e.app.Redis.Del(e.ctx, e.cfg.RedisPrefix+"hb:"+gone.id.String()).Err())
+	eventually(t, 5*time.Second, "offer to move on", func() bool { return len(e.offers(next)) == 1 })
+	if e.count(`SELECT reserved_slots FROM riders WHERE id = $1`, gone.id) != 0 {
+		t.Fatal("the offline rider's slot was not released")
+	}
+	e.checkInvariants()
+}
+
+func TestWorkerHealth(t *testing.T) {
+	e := newEnv(t)
+	e.do("GET", "/workerz", "", nil).want(t, 503, "")
+	e.do("HEAD", "/readyz", "", nil).want(t, 200, "") // the API itself stays ready
+	e.startWorker()
+	eventually(t, 3*time.Second, "worker heartbeat", func() bool {
+		r := e.do("GET", "/workerz", "", nil)
+		return r.code == 200 && r.body["workers"] == 1.0 && r.body["dead_letters"] == 0.0
+	})
 }
 
 // Stress: 3 workers, 25 riders, 120 orders, and riders who accept, reject,
