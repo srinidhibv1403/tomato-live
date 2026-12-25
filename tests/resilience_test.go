@@ -135,6 +135,31 @@ func TestRedisOutageForClients(t *testing.T) {
 	e.do("GET", "/readyz", "", nil).want(t, 200, "")
 }
 
+// A deploy during a Redis interruption must not end in a crash loop.
+func TestStartWithoutRedis(t *testing.T) {
+	var redis *cable
+	e := newEnv(t, func(c *config.Config, _ *support.Provider) {
+		redis = through(t, &c.RedisURL)
+		redis.unplug()
+	})
+	e.do("GET", "/healthz", "", nil).want(t, 200, "")
+	e.do("GET", "/readyz", "", nil).want(t, 503, "")
+	rest, cust := e.kitchen()
+	id := e.readyOrder(rest, cust)
+	e.startWorker()
+
+	redis.plugIn()
+	eventually(t, 5*time.Second, "readiness", func() bool { return e.do("GET", "/readyz", "", nil).code == 200 })
+	rider := e.riderAt(1, 5)
+	eventually(t, 15*time.Second, "the order to be offered", func() bool { return len(e.offers(rider)) == 1 })
+	e.accept(rider, e.offers(rider)[0].OfferID).want(t, 200, "")
+	st := e.do("GET", "/api/orders/"+id, cust.token, nil).want(t, 200, "")
+	if !strings.Contains(string(st.raw), rider.id.String()) {
+		t.Fatalf("not assigned: %s", st.raw)
+	}
+	e.checkInvariants()
+}
+
 // The order commits while Redis is down, so its event cannot be published.
 // PostgreSQL holds it until the publisher gets through.
 func TestReadyDuringRedisOutage(t *testing.T) {

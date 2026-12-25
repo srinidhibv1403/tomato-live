@@ -59,6 +59,8 @@ After READY commits, the API also publishes directly to save the scheduler's del
 |---|---|
 | API dies after the commit, before publishing | `TestQueueLossRecovery`, `TestConcurrentPublishers` (the message is missing, the job is not) |
 | Redis is down when the order becomes READY, and the publisher restarts | `TestReadyDuringRedisOutage` |
+| The publisher is stopped while it is trying to reach Redis | `TestPublisherStoppedWhilePublishing` |
+| Redis is down when the API and worker start | `TestStartWithoutRedis` |
 | Same event many times | `TestDuplicateQueueMessages`, `TestManyWorkersSameOrder` |
 | Worker dies while processing | `TestWorkerCrashRecovery` |
 | Several publishers at once | `TestConcurrentPublishers` |

@@ -48,7 +48,7 @@ func NewLogger(service string) *slog.Logger {
 	return slog.New(slog.NewJSONHandler(os.Stdout, nil)).With("service", service)
 }
 
-// New connects to PostgreSQL and Redis and applies pending migrations.
+// New connects to PostgreSQL, applies pending migrations and prepares Redis.
 func New(ctx context.Context, cfg config.Config, log *slog.Logger) (*App, error) {
 	db, err := platform.OpenDB(ctx, cfg.DatabaseURL, cfg.DBMaxConns)
 	if err != nil {
@@ -59,10 +59,17 @@ func New(ctx context.Context, cfg config.Config, log *slog.Logger) (*App, error)
 		return nil, err
 	}
 	// Every blocked XREADGROUP holds a connection, hence the extra room.
-	rdb, err := platform.OpenRedis(ctx, cfg.RedisURL, cfg.DispatchWorkers+30)
+	rdb, err := platform.OpenRedis(cfg.RedisURL, cfg.DispatchWorkers+30)
 	if err != nil {
 		db.Close()
 		return nil, err
+	}
+	// Not fatal: everything that does not need Redis can already be served, and
+	// /readyz stays 503 until Redis answers.
+	ping, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if err := rdb.Ping(ping).Err(); err != nil {
+		log.Warn("starting without Redis", "err", err)
 	}
 	a := &App{Cfg: cfg, Log: log, DB: db, Redis: rdb}
 	a.Notifier = events.Notifier{Redis: rdb, Prefix: cfg.RedisPrefix, Log: log}
