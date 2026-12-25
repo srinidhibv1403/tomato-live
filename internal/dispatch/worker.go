@@ -208,7 +208,10 @@ func (w *Worker) schedule(ctx context.Context) error {
 			// back early: retry after 0.5, 1, 2, 4, then every 5 s, with jitter.
 			rest := ids[i:]
 			platform.PublishFailures.Add(float64(len(rest)))
-			_, dbErr := w.db.Exec(ctx, `UPDATE dispatch_jobs SET publish_failures = publish_failures + 1, last_error = $2,
+			// This must also work while shutting down, when ctx is already cancelled.
+			back, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+			defer cancel()
+			_, dbErr := w.db.Exec(back, `UPDATE dispatch_jobs SET publish_failures = publish_failures + 1, last_error = $2,
 				next_attempt_at = now() + make_interval(secs => LEAST(0.5 * power(2, LEAST(publish_failures, 10)), 5) * (0.8 + 0.4 * random()))
 				WHERE order_id = ANY($1) AND status IN ('QUEUED','OFFERED','WAITING')`, rest, "publish: "+err.Error())
 			return errors.Join(err, dbErr)

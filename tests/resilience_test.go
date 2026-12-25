@@ -164,6 +164,25 @@ func TestReadyDuringRedisOutage(t *testing.T) {
 	e.checkInvariants()
 }
 
+// A deploy can stop the publisher while it is waiting for Redis. It must hand
+// the order back rather than leave it leased until the lease runs out.
+func TestPublisherStoppedWhilePublishing(t *testing.T) {
+	var redis *cable
+	e := newEnv(t, viaRedisCable(t, &redis))
+	rest, cust := e.kitchen()
+	rider := e.riderAt(1, 5)
+	stop := e.startWorker()
+	redis.unplug()
+	id := e.readyOrder(rest, cust)
+	leased := `SELECT count(*) FROM dispatch_jobs WHERE order_id = $1 AND next_attempt_at > now() + interval '10 seconds'`
+	eventually(t, 10*time.Second, "the publisher to take the order", func() bool { return e.count(leased, id) == 1 })
+	stop()
+	redis.plugIn()
+	e.startWorker()
+	eventually(t, 5*time.Second, "the order to be offered", func() bool { return len(e.offers(rider)) == 1 })
+	e.checkInvariants()
+}
+
 func TestPostgresOutage(t *testing.T) {
 	var pg *cable
 	e := newEnv(t, func(c *config.Config, _ *support.Provider) { pg = through(t, &c.DatabaseURL) })
