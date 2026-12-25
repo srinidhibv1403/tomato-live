@@ -1,0 +1,62 @@
+// Package events records the durable order timeline and nudges live listeners.
+package events
+
+import (
+	"context"
+	"encoding/json"
+	"log/slog"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/redis/go-redis/v9"
+)
+
+// Timeline event types. Public ones are shown to customers over SSE.
+const (
+	OrderPlaced     = "ORDER_PLACED"
+	PaymentVerified = "PAYMENT_VERIFIED"
+	StatusChanged   = "STATUS_CHANGED"
+	RiderAssigned   = "RIDER_ASSIGNED"
+
+	OfferCreated   = "OFFER_CREATED"
+	OfferExpired   = "OFFER_EXPIRED"
+	OfferRejected  = "OFFER_REJECTED"
+	DispatchFailed = "DISPATCH_FAILED"
+)
+
+var public = map[string]bool{OrderPlaced: true, PaymentVerified: true, StatusChanged: true, RiderAssigned: true}
+
+// Append writes a timeline row inside the caller's transaction, so the timeline
+// can never disagree with the state change it describes. Callers hold the order
+// row lock, which makes ids monotonic per order in commit order.
+func Append(ctx context.Context, tx pgx.Tx, orderID uuid.UUID, typ string, data map[string]any) error {
+	if data == nil {
+		data = map[string]any{}
+	}
+	b, err := json.Marshal(data)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `INSERT INTO order_events (order_id, type, public, data) VALUES ($1,$2,$3,$4)`,
+		orderID, typ, public[typ], b)
+	return err
+}
+
+// Topics used on Redis Pub/Sub.
+func OrderTopic(id uuid.UUID) string    { return "order:" + id.String() }
+func LocationTopic(id uuid.UUID) string { return "loc:" + id.String() }
+func OfferTopic(id uuid.UUID) string    { return "offer:" + id.String() }
+
+// Notifier publishes best-effort nudges after commit. Losing one is harmless:
+// listeners re-read PostgreSQL on every nudge and also on every SSE heartbeat.
+type Notifier struct {
+	Redis  *redis.Client
+	Prefix string
+	Log    *slog.Logger
+}
+
+func (n Notifier) Notify(ctx context.Context, topic string) {
+	if err := n.Redis.Publish(context.WithoutCancel(ctx), n.Prefix+topic, "").Err(); err != nil {
+		n.Log.Warn("pubsub publish failed", "topic", topic, "err", err)
+	}
+}
