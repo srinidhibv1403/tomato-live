@@ -6,7 +6,7 @@ Measured against the deployed service on 25 December 2026. Every number below wa
 
 | | |
 |---|---|
-| Target | https://tomato-live-onm0.onrender.com, several commits, listed below; the latest is `32dacba` |
+| Target | https://tomato-live-onm0.onrender.com, several commits, listed below; the latest in detail here is `32dacba`; for `2f96aa9` see [SSE_DISPATCH_OPTIMIZATION.md](SSE_DISPATCH_OPTIMIZATION.md#live-results-on-render) |
 | Hosting | Render free plan, Singapore: one container running the API and one worker, free PostgreSQL 18, free Redis |
 | Client | One laptop over the public internet, HTTPS |
 | Load | 100 riders (capacity 2), 10 restaurants, 100 customers, 300 orders spread over 2 minutes |
@@ -69,6 +69,10 @@ Latency is measured on the server from READY to accepted, so it includes the rid
 | 16:07 | `d414d68` | 8 | 300 / 300 | 1.49 s | 4.20 s | 31.7 s | 32.9 s | 0 of 36,967 | 0 |
 | 16:17 | `32dacba` | 11 | 300 / 300 | 0.58 s | 3.30 s | 31.3 s | 33.0 s | 0 of 38,262 | 0 |
 | 16:21 | `32dacba` | 7 | 300 / 300 | 0.50 s | 1.61 s | 30.7 s | 31.0 s | 0 of 39,037 | 0 |
+| 26 Dec 14:24 | `32dacba` | 9 | 300 / 300 | 0.59 s | 2.70 s | 32.7 s | 33.7 s | 0 of 36,882 | 0 |
+| 26 Dec 14:37 | `2f96aa9`, polling | 8 | 300 / 300 | 0.60 s | 1.90 s | 31.2 s | 31.7 s | 0 of 33,214 | 0 |
+| 26 Dec 14:32 | `2f96aa9`, streams | 11 | 300 / 300 | 0.15 s | 0.60 s | 30.6 s | 30.9 s | 0 of 5,769 | 0 |
+| 26 Dec 14:41 | `2f96aa9`, streams | 5 | 300 / 300 | 0.14 s | 0.50 s | 30.6 s | 30.9 s | 0 of 5,758 | 0 |
 
 **The observability change did not improve latency, and latency varies between runs of the same code.** The median was 0.62 to 0.80 s before the change and 0.80 to 1.60 s after it, until `32dacba` (see "Fewer round trips"). At 12:52 more than 5% of the orders met an ignored offer, so P95 itself is an ignored offer. Without ignored offers, P95 was 1.80 s before and 4.40 s after, from one run each. What was measured about the cause:
 
@@ -105,7 +109,7 @@ With a network delay of 10 ms per round trip and no CPU limit, the median READY 
 ## Bottlenecks and recommendations
 
 - **Ignored offers dominate the tail.** A shorter `OFFER_TTL` would reduce it, but 30 seconds is a requirement.
-- **The free CPU quota is the limit.** The same load without a CPU limit has a P50 of about 0.3 s. Most of the CPU goes to riders polling for offers twice a second; the existing stream `/api/riders/{id}/offers/stream` avoids that.
+- **The free CPU quota is the limit.** The same load without a CPU limit has a P50 of about 0.3 s. Most of the CPU goes to riders polling for offers twice a second; with the stream `/api/riders/{id}/offers/stream` instead, the API used 0.045 cores live.
 - **The free web service sleeps when idle**, so the first request after a pause is slow. Open `/readyz` a minute before a demonstration, or use a paid instance.
 - **One container runs both processes.** On a paid plan, run the worker as its own service.
 - **The free database expires on 24 January 2027.**

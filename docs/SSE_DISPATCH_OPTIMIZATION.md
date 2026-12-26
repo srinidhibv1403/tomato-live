@@ -1,20 +1,20 @@
 # Offers over SSE instead of polling
 
-Riders' apps used to ask for offers twice a second. They can now listen to `GET /api/riders/{id}/offers/stream` and poll only while the stream is down. All measurements here were made on one laptop on 26 December 2026. **Nothing here has been deployed or measured on Render yet.**
+Riders' apps used to ask for offers twice a second. They can now listen to `GET /api/riders/{id}/offers/stream` and poll only while the stream is down. It is deployed on Render since 26 December 2026 (commit `2f96aa9`). Live and laptop measurements are kept apart below.
 
 ## Summary
 
-100 riders, 300 orders, 2 minutes, API and worker limited to 0.08 cores together (about what Render's free plan gives), two rounds:
+**Live on Render**, 100 riders, 300 orders, 2 minutes:
 
-| | Polling (`32dacba`) | Streams (this version) |
+| | Polling (`32dacba`) | Streams (`2f96aa9`, two runs) |
 |---|---|---|
-| Offer created to seen by the rider, P50 | 495 / 513 ms | 7 / 7 ms |
-| READY to accepted, P50 | 586 / 586 ms | 37 / 38 ms |
-| Requests per second | 231 / 232 | 35 / 35 |
-| CPU, API and worker | 0.083 / 0.077 cores (at the limit) | 0.033 / 0.036 cores |
-| Database queries | 53,771 / 52,549 | 23,197 / 23,411 |
+| Offer created to seen by the rider, P50 | 447 ms | 128 / 107 ms |
+| READY to accepted, P50 | 587 ms | 149 / 144 ms |
+| READY to accepted, P95 | 2.70 s | 0.60 / 0.50 s |
+| Requests per second | 232 | 40 / 38 |
+| API CPU | 0.121 cores | 0.046 / 0.044 cores |
 
-**Most of this comes from clients using the stream, which already existed.** The old stream has the same latency. This version makes it cheaper and safe to rely on.
+**Most of this comes from clients using the stream, which already existed.** On a laptop, the old stream has the same latency. This version makes it cheaper and safe to rely on.
 
 ## What was there before
 
@@ -90,11 +90,56 @@ During a deployment an old worker may still notify on the old topics. The 5-seco
 - At most five streams per rider and process. A sixth closes the oldest, so a phone with dead connections is never locked out.
 - `?access_token=` still works for `EventSource`; the access log records only the path.
 
-## Benchmarks
+## Live results on Render
 
-Five variants ran **at the same time**, each with its own database, 100 riders, 300 orders in 2 minutes and 3% of offers ignored. "Drops" cuts every rider's connection every 10 to 30 seconds. "Seen" is the time from the offer's creation in PostgreSQL to the rider's app handling it.
+Commit `2f96aa9`, free plan, 26 December 2026, 14:24 to 14:53 UTC. The client was one laptop on the public internet. Every run: 100 riders, 300 orders in 2 minutes, 3% of offers ignored.
 
-**Limited to 0.08 cores, round 1 / round 2**
+| | `32dacba`, polling | `2f96aa9`, polling | `2f96aa9`, streams (two runs) | `2f96aa9`, streams with drops |
+|---|---|---|---|---|
+| Offer created to seen by the rider, P50 | 447 ms | 447 ms | **128 / 107 ms** | 110 ms |
+| P95 | 941 ms | 857 ms | **242 / 203 ms** | 414 ms |
+| P99 | 1.45 s | 1.24 s | 382 / 396 ms | 561 ms |
+| READY to accepted, P50 | 587 ms | 600 ms | **149 / 144 ms** | 142 ms |
+| P95 | 2.70 s | 1.90 s | **0.60 / 0.50 s** | 0.53 s |
+| P99 | 32.7 s | 31.2 s | 30.6 / 30.6 s | 30.5 s |
+| Assigned / delivered | 300 / 300 | 300 / 300 | 300 / 300, both | 300 / 300 |
+| Offers made / never seen | 309 / 0 | 308 / 0 | 311 / 0, 305 / 0 | 306 / 0 |
+| Late accepts tried / succeeded | 9 / 0 | 8 / 0 | 11 / 0, 5 / 0 | 6 / 0 |
+| Duplicate assignments, capacity violations | 0, 0 | 0, 0 | 0, 0 | 0, 0 |
+| API errors | 0 of 36,882 | 0 of 33,214 | 0 of 5,769, 0 of 5,758 | 0 of 8,895 |
+| Overdue jobs, most at once | 0 | 0 | 0 / 0 | 0 |
+| Requests per second | 232 | 237 | 40 / 38 | 57 |
+| Requests polling for offers | 31,305 | 27,969 | 269 / 58 | 3,199 |
+| API CPU, mean | 0.121 cores | 0.125 cores | **0.046 / 0.044 cores** | 0.059 cores |
+| API memory, peak | 39 MB | 39 MB | 42 / 43 MB | 46 MB |
+
+- **P99 is still an ignored offer**, which holds its order for the required 30 seconds.
+- **Reconnecting:** with every rider cut off every 10 to 30 seconds, 698 connections were lost and 689 opened again. No attempt failed; the rest had not come back when the run ended or were cut again while connecting.
+- **Live checks:** all 25 contract checks passed, and 15 more for streams: refusals (401, 403), an offer arriving, both valid offers in the first event after a reconnect, accepting after it, a second accept (409), a late accept (410), an expired offer not sent, heartbeats through the proxy, and the five-stream limit.
+
+**More than 100 streams**
+
+| Streams open | Opened / failed / dropped | First list, P50 / P95 | API memory |
+|---|---|---|---|
+| 150, idle | 150 / 0 / 0 | 271 / 355 ms | 47 MB |
+| 300, idle | 300 / 0 / 0 | 274 / 545 ms | 53 MB |
+| 400: 300 idle, 100 working through 100 orders in 40 s | 400 / 0 / 0 | 256 / 515 ms (the idle ones) | 67 MB |
+
+With 400 open, 100 of 100 orders were assigned and delivered, READY to accepted was 152 ms at P50 and 447 ms at P95, the API used 0.03 to 0.05 cores, and there were no errors. The limit was not looked for. Render's proxy sometimes reports a closed connection late, up to a minute, so `sse_connections` falls with a delay; it returned to 0.
+
+**How it was measured**
+
+- *Offer created* comes from the worker's log and uses the database's clock; *seen* uses the laptop's. The difference between the clocks was estimated before each run and is certain only to within about 0.12 s, so the absolute times may be off by that much. The estimates agreed to within 15 ms, so the comparison between columns is much more reliable.
+- CPU and memory are the API process only. The worker's metrics are not public.
+- **Database queries were not measured live**, because the database accepts no outside connections. Every polling request is one query, so about 28,000 to 31,000 of them were replaced; the full counts below are from the laptop.
+- **A Redis outage was not caused on the live service.** Recovery from one is covered by `TestOfferStreamWithoutRedis`, locally and in CI.
+- One or two runs per column show the direction and rough size, not an exact percentage.
+
+## Laptop benchmarks
+
+These are **not** production figures: there is no network distance between client, API, database and Redis. They compare the variants under equal conditions. Five variants ran **at the same time**, each with its own database, 100 riders, 300 orders in 2 minutes and 3% of offers ignored. "Drops" cuts every rider's connection every 10 to 30 seconds. "Seen" is the time from the offer's creation in PostgreSQL to the rider's app handling it.
+
+**API and worker limited to 0.08 cores together, about what the free plan gives; round 1 / round 2**
 
 | | Old, polling | Old, stream | New, polling | New, stream | New, stream with drops |
 |---|---|---|---|---|---|
@@ -160,9 +205,9 @@ Repeat it against a running instance: `go run ./scripts/simulator.go -ignore 0.0
 
 ## Remaining limitations
 
-- **Not measured on Render.** Network distance and its proxy will add to these times.
+- **The live gain is smaller than on the laptop** (about 0.1 s against 7 ms), because every step crosses a network.
 - **The gain needs clients to switch.** Apps that keep polling cost as much as before.
-- **Only 100 streams were load-tested.** Each open stream holds a connection and a goroutine.
+- **At most 400 streams were tested live**, 1,000 idle ones on the laptop. Each holds a connection and two goroutines.
 - **An ignored offer still costs 30 seconds**, which is required.
 - **While Redis is down, no new offers are made**, as before.
 - **An answered or expired offer can stay in the list for up to 5 seconds.** Accepting it is refused.
