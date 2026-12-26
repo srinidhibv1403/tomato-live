@@ -5,6 +5,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/hmac"
@@ -23,6 +24,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -39,7 +41,10 @@ var (
 	duration = flag.Duration("duration", 2*time.Minute, "period over which orders are created")
 	settle   = flag.Duration("settle", 75*time.Second, "how long to wait for stragglers afterwards")
 	ping     = flag.Duration("ping", 5*time.Second, "location ping interval")
-	poll     = flag.Duration("poll", 500*time.Millisecond, "offer poll interval")
+	poll     = flag.Duration("poll", 500*time.Millisecond, "offer poll interval, also used while a stream is down")
+	stream   = flag.Bool("stream", true, "receive offers over SSE; false polls for them")
+	drop     = flag.Duration("drop", 0, "average time after which a rider loses its stream and reconnects (0: never)")
+	seenLog  = flag.String("seen", "", "write when each offer was first seen to this file (offer id, unix microseconds)")
 	carry    = flag.Duration("carry", 8*time.Second, "simulated time from pickup to delivery")
 	ignore   = flag.Float64("ignore", 0.05, "probability that a rider lets an offer expire")
 	lat      = flag.Float64("lat", 12.9716, "centre latitude")
@@ -49,6 +54,10 @@ var (
 // HTTP/1.1 only: with HTTP/2 all simulated devices would share one connection,
 // and a single network fault would hit every one of them at once.
 var client = &http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{MaxIdleConnsPerHost: 200, MaxConnsPerHost: 200, Protocols: http1()}}
+
+// Streams stay open, so they get no overall timeout and do not use up the
+// connections of ordinary requests.
+var streams = &http.Client{Transport: &http.Transport{ResponseHeaderTimeout: 20 * time.Second, Protocols: http1()}}
 
 func http1() *http.Protocols {
 	p := new(http.Protocols)
@@ -86,8 +95,8 @@ type stats struct {
 	unsure    map[string]string          // order -> rider whose accept got no answer at all
 	load      map[string]int             // rider -> orders carried right now
 	overload  int
-	seen      map[string]bool // offers noticed
-	stranger  string          // token of a customer who never orders
+	seen      map[string]time.Time // offers noticed
+	stranger  string               // token of a customer who never orders
 	ignored   map[string]bool
 	errors    map[string]int
 	pings     int
@@ -101,6 +110,8 @@ type stats struct {
 	healthChecks, workerDown, maxLate int
 	maxUnacked, dispatchErrors, dead  int
 	lost                              int // requests that got no answer and were sent again
+	polls, opened, cuts, reopened     int // offer requests; streams opened, lost, and opened again
+	streamErrors                      int // failed attempts to open a stream
 }
 
 // count records one API call for the error rate. Deliberate misuse (replays,
@@ -230,7 +241,7 @@ func run() error {
 	}
 	fmt.Printf("%d riders, %d restaurants, %d customers; %d orders over %s\n", *nRiders, *nRests, *nCust, *nOrders, *duration)
 	st := &stats{created: map[string]actor{}, accepts: map[string]map[string]bool{}, unsure: map[string]string{}, load: map[string]int{},
-		seen: map[string]bool{}, ignored: map[string]bool{}, errors: map[string]int{}}
+		seen: map[string]time.Time{}, ignored: map[string]bool{}, errors: map[string]int{}}
 
 	last := len(actors.Customers) - 1
 	st.stranger, actors.Customers = actors.Customers[last].Token, actors.Customers[:last]
@@ -393,8 +404,14 @@ func ride(ctx context.Context, st *stats, r actor) {
 	case <-time.After(rand.N(*poll)):
 	}
 	pings, polls := time.NewTicker(*ping), time.NewTicker(*poll)
+	var pushed chan []offer
+	var live atomic.Bool
+	if *stream {
+		pushed = make(chan []offer)
+	}
 	defer pings.Stop()
 	defer polls.Stop()
+	took, again := map[string]bool{}, false
 	var trips sync.WaitGroup
 	defer trips.Wait()
 	sendPing := func() {
@@ -410,70 +427,162 @@ func ride(ctx context.Context, st *stats, r actor) {
 		st.Unlock()
 	}
 	sendPing()
+	if *stream {
+		trips.Go(func() { listen(ctx, st, r, pushed, &live) })
+	}
 	for {
+		var in struct{ Offers []offer }
 		select {
 		case <-ctx.Done():
 			return
 		case <-pings.C:
 			sendPing()
+			continue
+		case in.Offers = <-pushed:
 		case <-polls.C:
-			var in struct {
-				Offers []struct {
-					OfferID string `json:"offer_id"`
-					OrderID string `json:"order_id"`
-				}
+			if live.Load() && !again {
+				continue // polling is only the fallback
 			}
+			again = false
+			st.Lock()
+			st.polls++
+			st.Unlock()
 			if err := st.call(ctx, "GET", path+"/offers", r.Token, nil, &in); err != nil {
 				if ctx.Err() == nil {
 					st.fail("offers", err)
 				}
 				continue
 			}
-			for _, o := range in.Offers {
-				st.Lock()
-				if !st.seen[o.OfferID] {
-					st.seen[o.OfferID] = true
-					st.ignored[o.OfferID] = rand.Float64() < *ignore
-					if st.ignored[o.OfferID] {
-						trips.Go(func() { acceptLate(ctx, st, r, o.OfferID) })
-					}
-				}
-				skip := st.ignored[o.OfferID]
-				st.Unlock()
-				if skip {
-					continue
-				}
-				mine := func(v orderView) bool { return v.RiderID != nil && *v.RiderID == r.ID }
-				view, err := st.change(ctx, path+"/offers/"+o.OfferID+"/accept", r.Token, nil, o.OrderID, mine)
-				if err != nil {
-					if ctx.Err() == nil {
-						st.fail("accept", err)
-						st.Lock()
-						var lost *url.Error
-						if errors.As(err, &lost) { // the server may have committed it
-							st.unsure[o.OrderID] = r.ID
-						} else {
-							st.rejected++
-						}
-						st.Unlock()
-					}
-					continue
-				}
-				st.Lock()
-				if st.accepts[o.OrderID] == nil {
-					st.accepts[o.OrderID] = map[string]bool{}
-				}
-				st.accepts[o.OrderID][r.ID] = true
-				st.accepted++
-				if st.load[r.ID]++; st.load[r.ID] > *capacity {
-					st.overload++
-				}
-				st.Unlock()
-				route.add(view.Pickup, view.Dropoff)
-				trips.Go(func() { deliver(ctx, st, r, o.OrderID) })
+		}
+		for _, o := range in.Offers {
+			if took[o.OfferID] {
+				continue // a list can repeat an offer
 			}
+			st.Lock()
+			if st.seen[o.OfferID].IsZero() {
+				st.seen[o.OfferID] = time.Now()
+				st.ignored[o.OfferID] = rand.Float64() < *ignore
+				if st.ignored[o.OfferID] {
+					trips.Go(func() { acceptLate(ctx, st, r, o.OfferID) })
+				}
+			}
+			skip := st.ignored[o.OfferID]
+			st.Unlock()
+			if skip {
+				continue
+			}
+			mine := func(v orderView) bool { return v.RiderID != nil && *v.RiderID == r.ID }
+			view, err := st.change(ctx, path+"/offers/"+o.OfferID+"/accept", r.Token, nil, o.OrderID, mine)
+			if err != nil {
+				again = true // a stream does not repeat an offer whose accept failed
+				if ctx.Err() == nil {
+					st.fail("accept", err)
+					st.Lock()
+					var lost *url.Error
+					if errors.As(err, &lost) { // the server may have committed it
+						st.unsure[o.OrderID] = r.ID
+					} else {
+						st.rejected++
+					}
+					st.Unlock()
+				}
+				continue
+			}
+			st.Lock()
+			if st.accepts[o.OrderID] == nil {
+				st.accepts[o.OrderID] = map[string]bool{}
+			}
+			st.accepts[o.OrderID][r.ID] = true
+			took[o.OfferID] = true
+			st.accepted++
+			if st.load[r.ID]++; st.load[r.ID] > *capacity {
+				st.overload++
+			}
+			st.Unlock()
+			route.add(view.Pickup, view.Dropoff)
+			trips.Go(func() { deliver(ctx, st, r, o.OrderID) })
 		}
 	}
+}
+
+type offer struct {
+	OfferID string `json:"offer_id"`
+	OrderID string `json:"order_id"`
+}
+
+// listen keeps a rider's stream open as an app would: when it ends or cannot be
+// opened, it is opened again after a pause, and live tells ride to poll until then.
+func listen(ctx context.Context, st *stats, r actor, out chan<- []offer, live *atomic.Bool) {
+	for again := false; ctx.Err() == nil; again = true {
+		one, cancel := context.WithCancel(ctx)
+		if *drop > 0 {
+			time.AfterFunc(*drop/2+rand.N(*drop), cancel)
+		}
+		err := receive(one, st, r, again, out, live)
+		live.Store(false)
+		cancel()
+		if ctx.Err() != nil {
+			return
+		}
+		st.Lock()
+		if err != nil {
+			st.streamErrors++
+			st.errors["offer stream: "+err.Error()]++
+		} else {
+			st.cuts++
+		}
+		st.Unlock()
+		select {
+		case <-ctx.Done():
+		case <-time.After(time.Second + rand.N(2*time.Second)): // what the server's "retry" asks for
+		}
+	}
+}
+
+// receive reads one stream until it ends. It returns an error if it never opened.
+func receive(ctx context.Context, st *stats, r actor, again bool, out chan<- []offer, live *atomic.Bool) error {
+	req, err := http.NewRequestWithContext(ctx, "GET", strings.TrimRight(*base, "/")+"/api/riders/"+r.ID+"/offers/stream", nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+r.Token)
+	res, err := streams.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil // cut on purpose while connecting
+		}
+		return err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return fmt.Errorf("HTTP %d", res.StatusCode)
+	}
+	event := ""
+	for lines := bufio.NewScanner(res.Body); lines.Scan(); {
+		if name, ok := strings.CutPrefix(lines.Text(), "event: "); ok {
+			event = name
+		}
+		data, ok := strings.CutPrefix(lines.Text(), "data: ")
+		if !ok || event != "offers" {
+			continue
+		}
+		var in struct{ Offers []offer }
+		if err := json.Unmarshal([]byte(data), &in); err != nil {
+			return err
+		}
+		if !live.Swap(true) {
+			st.Lock()
+			if st.opened++; again {
+				st.reopened++
+			}
+			st.Unlock()
+		}
+		select {
+		case out <- in.Offers:
+		case <-ctx.Done():
+		}
+	}
+	return nil
 }
 
 // route is the rider's list of stops. Only ride's goroutine touches it.
@@ -607,6 +716,9 @@ func summarize(st *stats) error {
 		{"Payment replays / applied twice", fmt.Sprintf("%d / %d", st.replays, st.replaysApplied)},
 		{"Foreign tracking attempts / allowed", fmt.Sprintf("%d / %d", st.snoops, st.snoopsAllowed)},
 		{"Server and client disagree on the rider", fmt.Sprint(mismatched)},
+		{"Requests polling for offers", fmt.Sprint(st.polls)},
+		{"Offer streams opened / failed to open", fmt.Sprintf("%d / %d", st.opened, st.streamErrors)},
+		{"Offer streams lost / opened again", fmt.Sprintf("%d / %d", st.cuts, st.reopened)},
 		{"Location pings stored", fmt.Sprint(st.pings)},
 		{"API error rate", ratio(st.failedCalls, st.calls)},
 		{"Connections lost, request retried", fmt.Sprint(st.lost)},
@@ -623,6 +735,15 @@ func summarize(st *stats) error {
 	}
 	if *report != "" {
 		if err := os.WriteFile(*report, []byte(md), 0o644); err != nil {
+			return err
+		}
+	}
+	if *seenLog != "" {
+		var b strings.Builder
+		for id, at := range st.seen {
+			fmt.Fprintf(&b, "%s %d\n", id, at.UnixMicro())
+		}
+		if err := os.WriteFile(*seenLog, []byte(b.String()), 0o644); err != nil {
 			return err
 		}
 	}
