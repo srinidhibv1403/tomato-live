@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/rand/v2"
 	"net/http"
 	"strconv"
 	"strings"
@@ -532,7 +533,8 @@ func sse(w http.ResponseWriter) func(event, id string, data any) error {
 		}
 		var buf bytes.Buffer
 		if first {
-			buf.WriteString("retry: 2000\n\n")
+			// Spread out, so that a restart does not bring everybody back at once.
+			fmt.Fprintf(&buf, "retry: %d\n\n", 1000+rand.IntN(2000))
 			first = false
 		}
 		if id != "" {
@@ -590,9 +592,6 @@ func (a *API) streamOffers(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.serveStream(w, r, func(ctx context.Context, emit func(string, string, any) error) error {
-		return a.Tracker.StreamOffers(ctx, id, func() (any, error) {
-			v, err := a.Offers.Pending(ctx, id)
-			return map[string]any{"offers": v}, err
-		}, emit)
+		return a.Tracker.StreamOffers(ctx, id, emit)
 	})
 }

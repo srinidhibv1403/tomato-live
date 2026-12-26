@@ -97,34 +97,53 @@ func (h *Hub) fanOut(m Message) {
 	}
 }
 
-func (h *Hub) NewSub() *Sub { return &Sub{make(chan Message, 32), h, map[string]bool{}} }
+func (h *Hub) NewSub() *Sub { return h.newSub(32) }
+
+func (h *Hub) newSub(buffer int) *Sub { return &Sub{make(chan Message, buffer), h, map[string]bool{}} }
 
 // Add subscribes to a topic and waits until Redis has confirmed it, so that a
 // snapshot read afterwards cannot miss a change in between.
 func (s *Sub) Add(ctx context.Context, name string) error {
-	h := s.hub
 	if s.topics[name] {
 		return nil
 	}
+	ready, err := s.join(ctx, name)
+	if err != nil {
+		return err
+	}
+	select {
+	case <-ready:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// request subscribes without waiting. The empty message that follows Redis's
+// confirmation tells the listener to read again.
+func (s *Sub) request(ctx context.Context, name string) error {
+	if s.topics[name] {
+		return nil
+	}
+	_, err := s.join(ctx, name)
+	return err
+}
+
+func (s *Sub) join(ctx context.Context, name string) (ready <-chan struct{}, err error) {
+	h := s.hub
 	h.mu.Lock()
+	defer h.mu.Unlock()
 	t := h.topics[name]
 	if t == nil {
 		t = &topic{map[*Sub]struct{}{}, make(chan struct{})}
 		if err := h.ps.Subscribe(ctx, h.prefix+name); err != nil {
-			h.mu.Unlock()
-			return err
+			return nil, err
 		}
 		h.topics[name] = t
 	}
 	t.subs[s] = struct{}{}
 	s.topics[name] = true
-	h.mu.Unlock()
-	select {
-	case <-t.ready:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	return t.ready, nil
 }
 
 func (s *Sub) Remove(name string) {

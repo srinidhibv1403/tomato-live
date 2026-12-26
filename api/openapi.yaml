@@ -236,7 +236,15 @@ paths:
     get:
       tags: [Riders]
       summary: Offers pushed as Server-Sent Events
-      responses: { "200": { description: Event stream, content: { text/event-stream: { schema: { type: string } } } } }
+      description: |
+        `offers` events carry the same JSON as `GET /api/riders/{id}/offers`: the complete list, once on connecting and
+        again whenever it changes. Replace the previous list with it. A `heartbeat` event follows after 15 quiet seconds.
+        After reconnecting, the first event contains every offer that is still valid, so nothing needs to be replayed.
+        If the stream cannot be opened, poll `GET /api/riders/{id}/offers` until it can. At most five streams per rider
+        stay open; a further one closes the oldest. `EventSource` clients may pass the token as `access_token`.
+      responses:
+        "200": { description: Event stream, content: { text/event-stream: { schema: { type: string } } } }
+        "503": { $ref: "#/components/responses/Error" }
   /api/riders/{id}/offers/{offerId}/accept:
     parameters: [{ $ref: "#/components/parameters/id" }, { $ref: "#/components/parameters/offerId" }]
     post:

@@ -18,6 +18,8 @@ var (
 		Name: "location_updates_total", Help: "Rider pings by result: stored, duplicate, stale, invalid, unavailable."}, []string{"result"})
 	OffersAnswered = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "offers_answered_total", Help: "Offers answered by riders."}, []string{"answer"})
+	OffersStreamed = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "offers_streamed_total", Help: "Offers sent over SSE by what found them: push, connect, or check (the push was lost or late)."}, []string{"cause"})
 	DispatchLatency = promauto.NewHistogram(prometheus.HistogramOpts{
 		Name: "dispatch_latency_seconds", Help: "From READY to accepted by a rider.",
 		Buckets: []float64{.1, .25, .5, 1, 2, 3, 5, 10, 20, 30, 45, 60, 120, 300}})

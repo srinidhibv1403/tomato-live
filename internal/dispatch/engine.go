@@ -104,7 +104,7 @@ func (e *Engine) Process(ctx context.Context, orderID uuid.UUID) (Outcome, error
 		if !hadOffer {
 			platform.FirstOfferLatency.Observe(float64(at.SinceReadyMS) / 1000)
 		}
-		e.notify.Notify(ctx, events.OfferTopic(*at.RiderID))
+		e.notify.Send(ctx, events.OffersTopic, at.RiderID.String())
 	}
 	if at.decided() {
 		e.log.Info("dispatch decision", "order_id", orderID, "outcome", at.Outcome, "retry", at.Retry, "radius_km", radius,

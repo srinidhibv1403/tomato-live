@@ -55,7 +55,10 @@ func Queue(b *pgx.Batch, orderID uuid.UUID, typ string, data map[string]any) err
 // Topics used on Redis Pub/Sub.
 func OrderTopic(id uuid.UUID) string    { return "order:" + id.String() }
 func LocationTopic(id uuid.UUID) string { return "loc:" + id.String() }
-func OfferTopic(id uuid.UUID) string    { return "offer:" + id.String() }
+
+// OffersTopic carries the id of each rider who got an offer. One topic for all
+// riders keeps the number of subscriptions independent of how many are online.
+const OffersTopic = "offers"
 
 // Notifier publishes best-effort nudges after commit. Losing one is harmless:
 // listeners re-read PostgreSQL on every nudge and also on every SSE heartbeat.
@@ -65,10 +68,13 @@ type Notifier struct {
 	Log    *slog.Logger
 }
 
-func (n Notifier) Notify(ctx context.Context, topic string) {
+func (n Notifier) Notify(ctx context.Context, topic string) { n.Send(ctx, topic, "") }
+
+// Send is Notify with a payload that says what to re-read.
+func (n Notifier) Send(ctx context.Context, topic, payload string) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
 	defer cancel()
-	if err := n.Redis.Publish(ctx, n.Prefix+topic, "").Err(); err != nil {
+	if err := n.Redis.Publish(ctx, n.Prefix+topic, payload).Err(); err != nil {
 		n.Log.Warn("pubsub publish failed", "topic", topic, "err", err)
 	}
 }

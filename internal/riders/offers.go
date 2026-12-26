@@ -47,6 +47,24 @@ func (s *Offers) Pending(ctx context.Context, riderID uuid.UUID) ([]Offer, error
 	return out, err
 }
 
+// PendingByRider is Pending for many riders in one query. Riders without a live
+// offer are left out.
+func PendingByRider(ctx context.Context, db *pgxpool.Pool, ids []uuid.UUID) (map[uuid.UUID][]Offer, error) {
+	rows, err := db.Query(ctx, `SELECT rider_id, id, order_id FROM rider_offers
+		WHERE rider_id = ANY($1) AND status = 'PENDING' AND expires_at > now() ORDER BY created_at`, ids)
+	if err != nil {
+		return nil, err
+	}
+	out := map[uuid.UUID][]Offer{}
+	var rider uuid.UUID
+	var o Offer
+	_, err = pgx.ForEachRow(rows, []any{&rider, &o.OfferID, &o.OrderID}, func() error {
+		out[rider] = append(out[rider], o)
+		return nil
+	})
+	return out, err
+}
+
 // lockOffer takes the locks every order-changing transaction takes, in the
 // same order (order row, then offer row), so these paths cannot deadlock.
 // It returns the database time at which the offer was found to be live.

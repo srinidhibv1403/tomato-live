@@ -39,11 +39,16 @@ type Tracker struct {
 	db        *pgxpool.Pool
 	hub       *Hub
 	eta       *Estimator
+	offers    *offerFeed
 	Heartbeat time.Duration
 }
 
 func NewTracker(db *pgxpool.Pool, h *Hub, e *Estimator) *Tracker {
-	return &Tracker{db, h, e, 15 * time.Second}
+	feed := newOfferFeed(h, func(ctx context.Context, ids []uuid.UUID) (map[uuid.UUID][]riders.Offer, error) {
+		return riders.PendingByRider(ctx, db, ids)
+	})
+	go feed.run() // until the hub closes
+	return &Tracker{db, h, e, feed, 15 * time.Second}
 }
 
 // etaStep is the change that makes a new ETA worth its own event.
@@ -181,32 +186,4 @@ func (t *Tracker) Stream(ctx context.Context, orderID uuid.UUID, lastID string, 
 		}
 	}
 	return emit("end", id(), map[string]any{"order_id": o.ID, "status": o.Status, "timestamp": time.Now().UTC()})
-}
-
-// StreamOffers tells a rider's app immediately when an offer arrives.
-func (t *Tracker) StreamOffers(ctx context.Context, riderID uuid.UUID, pending func() (any, error), emit Emit) error {
-	sub := t.hub.NewSub()
-	defer sub.Close()
-	if err := sub.Add(ctx, events.OfferTopic(riderID)); err != nil {
-		return err
-	}
-	beat := time.NewTicker(t.Heartbeat)
-	defer beat.Stop()
-	for {
-		v, err := pending()
-		if err != nil {
-			return err
-		}
-		if err := emit("offers", strconv.FormatInt(time.Now().UnixMilli(), 10), v); err != nil {
-			return err
-		}
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-t.hub.Done():
-			return nil
-		case <-beat.C:
-		case <-sub.C:
-		}
-	}
 }
