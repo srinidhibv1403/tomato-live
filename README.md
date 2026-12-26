@@ -116,7 +116,7 @@ Send `Authorization: Bearer <jwt>`. Tokens come from `/api/auth/register`, `/api
 | `POST /api/orders/:id/status` | depends on the transition | `PLACED → ACCEPTED → READY → PICKED_UP → DELIVERED`, or `CANCELLED` |
 | `GET /api/orders/:id/track` | participants, admin | Live tracking over SSE |
 | `POST /api/riders/:id/location` | rider | Position and heartbeat |
-| `GET /api/riders/:id/offers` (`/stream`) | rider | Pending offers, polled or pushed |
+| `GET /api/riders/:id/offers` (`/stream`) | rider | Pending offers. Use the stream; poll while it is down |
 | `POST /api/riders/:id/offers/:offerId/accept` (`/reject`) | rider | Answer an offer |
 | `POST /api/payments/webhook` | signed | Payment events |
 | `POST /api/support/ask` | participants, admin | Ask about an order |
@@ -171,6 +171,8 @@ es.addEventListener("end", () => es.close());
 ```
 
 Each of those events is a full snapshot (status, rider location, ETA). After a disconnect the browser sends `Last-Event-ID` and receives the durable events it missed.
+
+**Offers for a rider's app.** Listen to `/api/riders/:id/offers/stream` in the same way. Each `offers` event is the complete list of live offers, sent on connecting and whenever it changes, so a reconnecting rider misses nothing. Polling `/api/riders/:id/offers` keeps working and is the fallback. Details and measurements: [docs/SSE_DISPATCH_OPTIMIZATION.md](docs/SSE_DISPATCH_OPTIMIZATION.md).
 
 ## How dispatch works
 
@@ -266,7 +268,7 @@ The run against the deployed service is in [docs/LIVE_LOAD_TEST_RESULTS.md](docs
 | 300 orders in 25 s, worker killed mid-run and restarted 6 s later | 300 / 300 | 0 | 0 | 0.35 s / 5.5 s |
 | 1,000 riders, 3,000 orders in 60 s | 3,000 / 3,000 | 0 | 0 | 0.28 s / 0.49 s |
 
-These times include the simulated rider's reaction time (it polls every 0.5 s). The 30.5 s in the first row is the offer lifetime: those orders were first offered to a rider who never answered.
+These times include the simulated rider's reaction time (it polled every 0.5 s; the simulator now uses the stream unless given `-stream=false`). The 30.5 s in the first row is the offer lifetime: those orders were first offered to a rider who never answered.
 
 | Benchmark | Per operation |
 |---|---|

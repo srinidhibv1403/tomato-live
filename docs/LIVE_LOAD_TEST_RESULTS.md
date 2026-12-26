@@ -112,6 +112,8 @@ With a network delay of 10 ms per round trip and no CPU limit, the median READY 
 
 ## Repeat it
 
+The runs above polled for offers. The simulator now uses the offer stream by default, hence `-stream=false`.
+
 ```bash
-PAYMENT_WEBHOOK_SECRET=… go run ./scripts/simulator.go -url https://tomato-live-onm0.onrender.com -ignore 0.03 -settle 110s
+PAYMENT_WEBHOOK_SECRET=… go run ./scripts/simulator.go -url https://tomato-live-onm0.onrender.com -ignore 0.03 -settle 110s -stream=false
 ```

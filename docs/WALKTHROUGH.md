@@ -106,6 +106,8 @@ Tests: `TestWorkerCrashRecovery`, `TestQueueLossRecovery`, `TestPoisonMessageIsD
 
 `Hub` keeps one Redis connection per API process however many viewers there are. Each client has a bounded buffer that drops its oldest message when full, and each write has a deadline, so a slow client cannot hold up others.
 
+**Rider offers** ([`offers.go`](../internal/tracking/offers.go)) work differently, because every connected rider would otherwise cost a subscription and a repeated query. One goroutine per process, `offerFeed`, listens to one topic that carries rider ids, reads the offers of all riders named since its last read in one query, and gives each stream its new list. Every five seconds it reads everybody's, which finds offers whose notification was lost. See [SSE_DISPATCH_OPTIMIZATION.md](SSE_DISPATCH_OPTIMIZATION.md).
+
 ## 10. How is the ETA calculated?
 
 `Estimate` ([`eta.go`](../internal/tracking/eta.go)) is a pure function: remaining preparation + rider to restaurant + restaurant to customer + handover time. Riding time is haversine distance × 1.3 ÷ average speed, times a factor between 0.7 and 2 from the restaurant's recent deliveries. It is recomputed on every location and status event; a separate `eta` event goes out when it moves by 30 seconds or more.

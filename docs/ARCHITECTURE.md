@@ -93,6 +93,7 @@ A 200 means Redis has confirmed the write. A position is live data, not a durabl
 | Location pings | 503, retry | work |
 | New offers | wait, then resume by themselves | wait, then resume by themselves |
 | Tracking | 503 for new streams; open streams send no positions | 5xx |
+| Rider offer streams | open, also for new connections; read from PostgreSQL every 5 s | existing ones stay open and catch up afterwards; new ones 503 |
 | AI support | answers without a rider position | 5xx |
 | `/readyz` | 503 | 503 |
 | `/healthz` | 200, because restarting would not help | 200 |
@@ -109,7 +110,7 @@ The row is written in the offer's transaction and holds the 20 nearest candidate
 
 | Where | What |
 |---|---|
-| API `/metrics` | `dispatch_latency_seconds`, `offers_answered_total`, `location_updates_total{result}`, HTTP and SSE metrics, and gauges read from the shared stores: `dispatch_jobs`, `dispatch_messages`, `dispatch_workers`, `dispatch_offers_recent`, `riders{presence}` |
+| API `/metrics` | `dispatch_latency_seconds`, `offers_answered_total`, `location_updates_total{result}`, `offers_streamed_total{cause}`, HTTP and SSE metrics, and gauges read from the shared stores: `dispatch_jobs`, `dispatch_messages`, `dispatch_workers`, `dispatch_offers_recent`, `riders{presence}` |
 | Worker `:9090/metrics` | `dispatch_first_offer_seconds`, `dispatch_outcomes_total`, `offers_expired_total`, `dispatch_duplicate_deliveries_total`, `dispatch_publish_failures_total`, `dispatch_dead_letters_total` |
 
 **Health.** `/healthz`: the process runs. `/readyz`: PostgreSQL and Redis answer. `/workerz`: a worker has reported in the last 20 seconds, with its last processing time, pending events, backlog and dead letters. The worker's own `:9090/healthz` also fails if its loops stop.
